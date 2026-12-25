@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! A small made-up machine that passes all checks, and the ways to break it. A check that
+//! cannot fail proves nothing.
+const std = @import("std");
+const boot = @import("boot_info");
+const checks = @import("checks.zig");
+const cpu = @import("cpu.zig");
+const Kind = boot.Kind;
+const testing = std.testing;
+
+const memory_size = 4 * 1024 * 1024;
+const kernel_virt = boot.min_kernel_address;
+
+// Physical addresses in the made-up machine.
+const tables_at = 0x100000;
+const info_at = 0x110000;
+const gdt_at = 0x110100;
+const map_at = 0x111000;
+const stack_top = 0x131000;
+const efi_map_at = 0x138000;
+const kernel_at = 0x140000;
+const rsdp_at = 0x160010;
+const system_table_at = 0x180000;
+const framebuffer_at = 0x30000000;
+
+const map_stride = 32; // larger than an entry, which readers must cope with
+const good_map = [_]boot.MemoryRegion{
+    .{ .base = 0, .length = 0x100000, .kind = Kind.usable },
+    .{ .base = 0x100000, .length = 0x40000, .kind = Kind.bootloader_reclaimable },
+    .{ .base = kernel_at, .length = 0x5000, .kind = Kind.kernel },
+    .{ .base = 0x145000, .length = 0xb000, .kind = Kind.bootloader_reclaimable },
+    .{ .base = 0x150000, .length = 0x10000, .kind = Kind.reserved },
+    .{ .base = 0x160000, .length = 0x10000, .kind = Kind.acpi_reclaimable },
+    .{ .base = 0x170000, .length = 0x10000, .kind = Kind.acpi_nvs },
+    .{ .base = 0x180000, .length = 0x10000, .kind = Kind.efi_runtime },
+    .{ .base = 0x190000, .length = 0x10000, .kind = Kind.unusable },
+    .{ .base = 0x200000, .length = 0x200000, .kind = Kind.usable },
+};
+
+/// The raw UEFI map behind `good_map`: type, base, end. Finer, in no order, and with two
+/// things that the list above leaves out because they are Reserved.
+const good_efi_map = [_][3]u64{
+    .{ 4, 0x200000, 0x280000 },
+    .{ 7, 0x280000, 0x400000 },
+    .{ 7, 0, 0x80000 },
+    .{ 3, 0x80000, 0x100000 },
+    .{ 1, 0x100000, 0x108000 },
+    .{ 2, 0x108000, 0x141000 }, // ends inside the kernel
+    .{ 2, 0x141000, 0x150000 },
+    .{ 0, 0x150000, 0x160000 },
+    .{ 9, 0x160000, 0x170000 },
+    .{ 10, 0x170000, 0x180000 },
+    .{ 5, 0x180000, 0x188000 },
+    .{ 6, 0x188000, 0x190000 },
+    .{ 8, 0x190000, 0x1a0000 },
+    .{ 14, 0x1a0000, 0x1b0000 }, // persistent memory
+    .{ 11, 0xfec00000, 0xfec01000 }, // MMIO
+};
+const efi_stride = 48;
+
+const present = 1;
+const write = 2;
+const large = 0x80;
+const user = 4;
+const no_execute = 1 << 63;
+
+const Machine = struct {
+    reserved: []u8,
+    memory: []u8,
+    state: cpu.EntryState,
+    handoff: checks.Handoff,
+    used_tables: u64,
+
+    /// In place, because `handoff` points into the machine itself.
+    fn init(self: *Machine) !void {
+        // The direct map must start at a multiple of 1 GiB, more than Zig can align to. Pages
+        // that are never touched cost nothing; `alloc` would fill all of them.
+        const reserved_size = (1 << 30) + memory_size;
+        const reserved = std.heap.page_allocator.rawAlloc(reserved_size, .@"1", @returnAddress()) orelse
+            return error.OutOfMemory;
+        self.reserved = reserved[0..reserved_size];
+        const start = std.mem.alignForward(usize, @intFromPtr(reserved), 1 << 30) - @intFromPtr(reserved);
+        self.memory = self.reserved[start..][0..memory_size];
+        @memset(self.memory, 0);
+        self.used_tables = 1;
+
+        for (good_map) |entry| switch (entry.kind) {
+            Kind.reserved, Kind.unusable => {},
+            else => {
+                var phys = entry.base;
+                while (phys < entry.base + entry.length) : (phys += 4096)
+                    self.map(self.window() + phys, phys, write | no_execute);
+            },
+        };
+        for (0..2) |i| self.map(self.window() + framebuffer_at + i * 4096, framebuffer_at + i * 4096, write | no_execute);
+        for ([_]u64{ 0, 0, no_execute, write | no_execute, write | no_execute }, 0..) |access, i|
+            self.map(kernel_virt + i * 4096, kernel_at + i * 4096, access);
+
+        self.at([3]u64, gdt_at).* = .{ 0, 0x00af9a000000ffff, 0x00cf92000000ffff };
+        self.at([8]u8, system_table_at).* = "IBI SYST".*;
+        const rsdp = self.at([36]u8, rsdp_at);
+        rsdp.* = "RSD PTR \x00FIRST \x02".* ++ @as([20]u8, @splat(0));
+        rsdp[20] = 36;
+        self.fixRsdp();
+
+        const info = self.bootInfo();
+        info.magic = boot.magic;
+        info.minor = 1;
+        info.total_size = 168;
+        info.flags = boot.flag_framebuffer;
+        info.hhdm_offset = self.window();
+        info.memmap_addr = map_at;
+        info.memmap_count = good_map.len;
+        info.memmap_stride = map_stride;
+        info.fb_addr = framebuffer_at;
+        info.fb_size = 320 * 16;
+        info.fb_width = 64;
+        info.fb_height = 16;
+        info.fb_pitch = 320;
+        info.fb_bpp = 32;
+        info.fb_red_mask = 0xff0000;
+        info.fb_green_mask = 0x00ff00;
+        info.fb_blue_mask = 0x0000ff;
+        info.rsdp_addr = rsdp_at;
+        info.kernel_phys_base = kernel_at;
+        info.kernel_virt_base = kernel_virt;
+        info.kernel_size = 0x5000;
+        info.efi_system_table = system_table_at;
+        info.efi_memmap_addr = efi_map_at;
+        info.efi_memmap_size = good_efi_map.len * efi_stride;
+        info.efi_desc_size = efi_stride;
+        info.efi_desc_version = 1;
+        for (good_map, 0..) |entry, i| self.region(i).* = entry;
+        for (good_efi_map, 0..) |entry, i| self.setDescriptor(i, entry[0], entry[1], entry[2]);
+
+        self.state = .{
+            .rsp = self.window() + stack_top - 8,
+            .rdi = self.window() + info_at,
+            .rflags = 0x2,
+            .cr0 = 0x80010033,
+            .cr3 = tables_at,
+            .cr4 = 0x60,
+            .efer = 0xd00,
+            .cs = 0x08,
+            .ss = 0x10,
+            .ds = 0x10,
+            .es = 0x10,
+            .dirty_bss = 0,
+        };
+        self.handoff = .{
+            .state = &self.state,
+            .info = info,
+            .regions = .{ .bytes = self.memory[map_at..][0 .. good_map.len * map_stride], .stride = map_stride },
+            .walker = .{ .cr3 = tables_at, .window = self.window() },
+            .gdt = .{ .limit = 23, .base = self.window() + gdt_at },
+            .image = .{
+                .code = kernel_virt,
+                .constant = kernel_virt + 0x2000,
+                .variable = kernel_virt + 0x3000,
+                .end = kernel_virt + 0x4123,
+            },
+        };
+    }
+
+    fn deinit(self: *Machine) void {
+        std.heap.page_allocator.rawFree(self.reserved, .@"1", @returnAddress());
+    }
+
+    fn window(self: *const Machine) u64 {
+        return @intFromPtr(self.memory.ptr);
+    }
+
+    fn at(self: *Machine, comptime T: type, phys: u64) *align(1) T {
+        return @ptrCast(self.memory[phys..][0..@sizeOf(T)]);
+    }
+
+    fn bootInfo(self: *Machine) *boot.BootInfo {
+        return @ptrFromInt(self.window() + info_at);
+    }
+
+    fn region(self: *Machine, index: usize) *align(1) boot.MemoryRegion {
+        return self.at(boot.MemoryRegion, map_at + index * map_stride);
+    }
+
+    fn setDescriptor(self: *Machine, index: usize, uefi_type: u64, base: u64, end: u64) void {
+        const descriptor = self.at([efi_stride]u8, efi_map_at + index * efi_stride);
+        @memset(descriptor, 0xee); // the padding and what a newer firmware appends
+        std.mem.writeInt(u32, descriptor[0..4], @intCast(uefi_type), .little);
+        std.mem.writeInt(u64, descriptor[8..16], base, .little);
+        std.mem.writeInt(u64, descriptor[24..32], (end - base) / 4096, .little);
+    }
+
+    fn map(self: *Machine, virt: u64, phys: u64, access: u64) void {
+        self.leaf(virt).* = phys | access | present;
+    }
+
+    fn unmap(self: *Machine, virt: u64) void {
+        self.leaf(virt).* = 0;
+    }
+
+    /// The bit on every level, which is what it takes.
+    fn openToUser(self: *Machine, virt: u64) void {
+        self.leaf(virt).* |= user;
+        var table: u64 = tables_at;
+        inline for (.{ 39, 30, 21 }) |shift| {
+            const entry = self.at(u64, table + (virt >> shift & 511) * 8);
+            entry.* |= user;
+            table = entry.* & 0x000ffffffffff000;
+        }
+    }
+
+    /// The entry for a 4 KiB page. Makes the tables above it if needed.
+    fn leaf(self: *Machine, virt: u64) *align(1) u64 {
+        var table: u64 = tables_at;
+        inline for (.{ 39, 30, 21 }) |shift| {
+            const entry = self.at(u64, table + (virt >> shift & 511) * 8);
+            if (entry.* == 0) {
+                entry.* = (tables_at + self.used_tables * 4096) | present | write;
+                self.used_tables += 1;
+            }
+            table = entry.* & 0x000ffffffffff000;
+        }
+        return self.at(u64, table + (virt >> 12 & 511) * 8);
+    }
+
+    fn fixRsdp(self: *Machine) void {
+        const rsdp = self.at([36]u8, rsdp_at);
+        for ([_][2]usize{ .{ 8, 20 }, .{ 32, 36 } }) |part| {
+            rsdp[part[0]] = 0;
+            var sum: u8 = 0;
+            for (rsdp[0..part[1]]) |byte| sum +%= byte;
+            rsdp[part[0]] = 0 -% sum;
+        }
+    }
+};
+
+test "a correct machine passes every check" {
+    var machine: Machine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    for (checks.all) |check| {
+        var detail: checks.Detail = .{};
+        check.run(&machine.handoff, &detail) catch {
+            std.debug.print("{s}: {s}\n", .{ check.name, detail.text() });
+            return error.TestUnexpectedResult;
+        };
+    }
+}
+
+test "an old RSDP and a missing framebuffer pass as well" {
+    var machine: Machine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const rsdp = machine.at([36]u8, rsdp_at);
+    rsdp[15] = 0;
+    @memset(rsdp[20..], 0xff); // not part of an ACPI 1.0 structure
+    rsdp[8] +%= 2;
+    const info = machine.bootInfo();
+    info.flags = 0;
+    inline for (@typeInfo(boot.BootInfo).@"struct".field_names) |name| {
+        if (comptime std.mem.startsWith(u8, name, "fb_")) @field(info, name) = 0;
+    }
+    for (0..2) |i| machine.unmap(machine.window() + framebuffer_at + i * 4096);
+    for (checks.all) |check| {
+        var detail: checks.Detail = .{};
+        try check.run(&machine.handoff, &detail);
+    }
+}
+
+const Break = struct {
+    check: []const u8,
+    /// Must be a part of the reported detail.
+    detail: []const u8,
+    apply: *const fn (*Machine) void,
+};
+
+const breaks = [_]Break{
+    .{ .check = "boot_info", .detail = "magic is ", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().magic ^= 1;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "major is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().major = 1;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "minor is 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().minor = 0;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "total_size is 176", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().total_size = 176;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "flags are 3", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().flags = 3;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "reserved0 is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().reserved0 = 1;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "reserved1 is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().reserved1 = 1;
+        }
+    }.f },
+    .{ .check = "segments", .detail = "cs is 38", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.cs = 0x38;
+        }
+    }.f },
+    .{ .check = "segments", .detail = "es is 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.es = 0;
+        }
+    }.f },
+    .{
+        .check = "segments",
+        .detail = "gdt entry 08 is ",
+        .apply = struct {
+            fn f(m: *Machine) void {
+                m.at([3]u64, gdt_at)[1] = 0x00cf9a000000ffff; // 32-bit code
+            }
+        }.f,
+    },
+    .{
+        .check = "segments",
+        .detail = "gdt entry 10 is ",
+        .apply = struct {
+            fn f(m: *Machine) void {
+                m.at([3]u64, gdt_at)[2] = 0x00cf90000000ffff; // read-only data
+            }
+        }.f,
+    },
+    .{ .check = "segments", .detail = "gdt limit is f", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.gdt.limit = 15;
+        }
+    }.f },
+    .{ .check = "flags", .detail = "IF is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rflags = 0x202;
+        }
+    }.f },
+    .{ .check = "flags", .detail = "DF is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rflags = 0x402;
+        }
+    }.f },
+    .{ .check = "stack", .detail = "rsp%16 is 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rsp -= 8;
+        }
+    }.f },
+    .{ .check = "stack", .detail = "return address is dead", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u64, stack_top - 8).* = 0xdead;
+        }
+    }.f },
+    .{ .check = "stack", .detail = "64 KiB below", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rsp = m.window() + tables_at + 0xfff8;
+        }
+    }.f },
+    .{ .check = "stack", .detail = "is not in the direct map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rsp = 0x1008;
+        }
+    }.f },
+    .{ .check = "control", .detail = "CR0.WP is 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.cr0 &= ~@as(u64, 1 << 16);
+        }
+    }.f },
+    .{ .check = "control", .detail = "EFER.NXE is 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.efer &= ~@as(u64, 1 << 11);
+        }
+    }.f },
+    .{
+        .check = "control",
+        .detail = "CR4 is 668, but only PAE and MCE may be set",
+        .apply = struct {
+            fn f(m: *Machine) void {
+                m.state.cr4 = 0x668; // as OVMF leaves it
+            }
+        }.f,
+    },
+    .{ .check = "control", .detail = "CR4.LA57 is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.cr4 |= 1 << 12;
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "no entries", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.regions.bytes = m.handoff.regions.bytes[0..0];
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "entry 9 is empty", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(9).length = 0;
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "entry 0 is not page aligned", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(0).length -= 1;
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "entry 9 wraps", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(9).length = 0xfffffffffffff000;
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "starts before", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(0).length += 0x1000;
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "starts before", .apply = struct {
+        fn f(m: *Machine) void {
+            std.mem.swap(boot.MemoryRegion, @alignCast(m.region(6)), @alignCast(m.region(7)));
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "entry 4 has kind 8", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(4).kind = 8;
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "entry 1 has reserved=1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(1).reserved = 1;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "is not all Kernel", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(2).kind = Kind.usable;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "bytes are Kernel, but", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(3).kind = Kind.kernel;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "BootInfo at ", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rdi = m.window() + 0x5000;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "memory map at 5000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().memmap_addr = 0x5000;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "UEFI memory map at 5000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_memmap_addr = 0x5000;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "GDT at ", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.gdt.base = m.window() + 0x5000;
+        }
+    }.f },
+    .{
+        .check = "ownership",
+        .detail = "page table at 7000",
+        .apply = struct {
+            fn f(m: *Machine) void {
+                m.at(u64, tables_at + 8).* = 0x7000 | present; // an otherwise harmless extra table
+            }
+        }.f,
+    },
+    .{ .check = "bss", .detail = "not zero at ffffffff80003ff8", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.dirty_bss = kernel_virt + 0x3ff8;
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "ffffffff80002000 is writable", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(kernel_virt + 0x2000).* |= write;
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "ffffffff80004000 is executable", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(kernel_virt + 0x4000).* &= ~@as(u64, no_execute);
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "ffffffff80001000 is at 144000, not 141000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(kernel_virt + 0x1000, kernel_at + 0x4000, 0);
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "ffffffff80003000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.unmap(kernel_virt + 0x3000);
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "has cache bits set", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(kernel_virt).* |= 0x10;
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "ffffffff80002000 is open to user mode", .apply = struct {
+        fn f(m: *Machine) void {
+            m.openToUser(kernel_virt + 0x2000);
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "kernel_size is 6000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().kernel_size = 0x6000;
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "kernel_virt_base is ", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().kernel_virt_base += 0x1000;
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "is not 1 GiB aligned", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().hhdm_offset += 0x1000;
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "175000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.unmap(m.window() + 0x175000);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "175000 leads to 176000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(m.window() + 0x175000, 0x176000, write | no_execute);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "140000 is read-only", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(m.window() + 0x140000, 0x140000, no_execute);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "3ff000 is executable", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(m.window() + 0x3ff000, 0x3ff000, write);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "110000 is open to user mode", .apply = struct {
+        fn f(m: *Machine) void {
+            m.openToUser(m.window() + info_at);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "30001000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.unmap(m.window() + framebuffer_at + 0x1000);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "150000 is mapped, but should not be", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(m.window() + 0x150000, 0x150000, write | no_execute);
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "30002000 is mapped, but should not be", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(m.window() + 0x30002000, 0x30002000, write | no_execute);
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "pitch 252 is too small", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_pitch = 252;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "is too small for 17 lines", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_height = 17;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "bpp is 30", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_bpp = 30;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "mask ff00 overlaps another", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_blue_mask = 0xff00;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "has gaps", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_blue_mask = 0x5f;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "masks use ffffff at 16 bpp", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_bpp = 16;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "without a framebuffer", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().flags = 0;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "no RSDP", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().rsdp_addr = 0;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "no signature", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().rsdp_addr += 16;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "checksum of the first 20 bytes is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u8, rsdp_at + 9).* += 1;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "checksum of all 36 bytes is 1", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u8, rsdp_at + 24).* += 1;
+        }
+    }.f },
+    // Long enough to run from the mapped page into the unmapped ones behind it.
+    .{ .check = "acpi", .detail = "RSDP length is 4096", .apply = struct {
+        fn f(m: *Machine) void {
+            m.unmap(m.window() + rsdp_at / 4096 * 4096 + 4096);
+            m.at(u8, rsdp_at + 20).* = 0;
+            m.at(u8, rsdp_at + 21).* = 0x10;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "RSDP length is 35", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u8, rsdp_at + 20).* = 35;
+        }
+    }.f },
+    .{ .check = "efi_tables", .detail = "no system table signature", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_system_table += 8;
+        }
+    }.f },
+    .{ .check = "efi_tables", .detail = "is not a multiple of 48", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_memmap_size += 40;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "170000 is Usable, but UEFI type 10 must be AcpiNvs", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(6).kind = Kind.usable;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "150000 is Usable, but UEFI type 0 must be Reserved", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(4).kind = Kind.usable;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "144000 is BootloaderReclaimable, but UEFI type 2 must be Kernel", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(2).length -= 0x1000;
+            m.region(3).base -= 0x1000;
+            m.region(3).length += 0x1000;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "145000 is Kernel, but UEFI type 2 must be BootloaderReclaimable", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(3).kind = Kind.kernel;
+        }
+    }.f },
+    // Missing regions: a whole one, and only the end of one.
+    .{ .check = "memory_kinds", .detail = "200000 is not listed, but UEFI type 4 must be Usable", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.regions.bytes = m.handoff.regions.bytes[0 .. (good_map.len - 1) * map_stride];
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "3ff000 is not listed, but UEFI type 7 must be Usable", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(9).length -= 0x1000;
+        }
+    }.f },
+    // Invented ones: longer than the firmware's, over memory that must be Reserved, and
+    // where the firmware reported nothing at all.
+    .{ .check = "memory_kinds", .detail = "400000 is Usable, but not in the UEFI map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(9).length += 0x1000;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "1a0000 is Unusable, but UEFI type 14 must be Reserved", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(8).length += 0x1000;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "fec00000 is EfiRuntime, but UEFI type 11 must be Reserved", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(4).* = .{ .base = 0xfec00000, .length = 0x1000, .kind = Kind.efi_runtime };
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "80000000 is Usable, but not in the UEFI map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(4).* = .{ .base = 0x80000000, .length = 0x1000, .kind = Kind.usable };
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "UEFI map entry 0 makes no sense", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_memmap_addr += 8;
+        }
+    }.f },
+    // 15 entries of 48 bytes are also 18 of 40, so the size alone does not give it away.
+    .{ .check = "memory_kinds", .detail = "UEFI map entry ", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_desc_size = 40;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "UEFI map of 720 bytes cannot have entries of 56", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_desc_size = 56;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "UEFI map of 720 bytes cannot have entries of 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_desc_size = 0;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "UEFI map at 150000 is not in the direct map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_memmap_addr = 0x150000;
+        }
+    }.f },
+    .{ .check = "efi_tables", .detail = "descriptor size is 0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_desc_size = 0;
+        }
+    }.f },
+    .{ .check = "efi_tables", .detail = "descriptor version is 2", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_desc_version = 2;
+        }
+    }.f },
+};
+
+test "every check notices what it is for" {
+    var seen: [checks.all.len]bool = @splat(false);
+    for (breaks, 0..) |item, number| {
+        var machine: Machine = undefined;
+        try machine.init();
+        defer machine.deinit();
+        item.apply(&machine);
+        const index = for (checks.all, 0..) |check, i| {
+            if (std.mem.eql(u8, check.name, item.check)) break i;
+        } else return error.NoSuchCheck;
+        seen[index] = true;
+        var detail: checks.Detail = .{};
+        if (checks.all[index].run(&machine.handoff, &detail)) |_| {
+            std.debug.print("break {d} ({s}, {s}) was not noticed\n", .{ number, item.check, item.detail });
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        if (std.mem.indexOf(u8, detail.text(), item.detail) == null) {
+            std.debug.print("break {d} ({s}): \"{s}\" instead of \"{s}\"\n", .{ number, item.check, detail.text(), item.detail });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(std.mem.allEqual(bool, &seen, true));
+}
+
+test "a wrong stride that fits the size is noticed by memory_kinds only" {
+    var machine: Machine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    machine.bootInfo().efi_desc_size = 40;
+    for (checks.all) |check| {
+        var detail: checks.Detail = .{};
+        const passed = if (check.run(&machine.handoff, &detail)) |_| true else |_| false;
+        try testing.expectEqual(!std.mem.eql(u8, check.name, "memory_kinds"), passed);
+    }
+}
+
+test "what the contract leaves open passes every check" {
+    const allowed = [_]*const fn (*Machine) void{
+        struct {
+            fn withoutMachineChecks(m: *Machine) void {
+                m.state.cr4 = 0x20;
+            }
+        }.withoutMachineChecks,
+        // Reserved memory, memory that is not listed, and the end of what is mapped.
+        struct {
+            fn rsdpInReservedMemory(m: *Machine) void {
+                m.bootInfo().rsdp_addr = 0x150000;
+            }
+        }.rsdpInReservedMemory,
+        struct {
+            fn rsdpInUnlistedMemory(m: *Machine) void {
+                m.bootInfo().rsdp_addr = 0xe0000000;
+            }
+        }.rsdpInUnlistedMemory,
+        struct {
+            fn rsdpHalfInReservedMemory(m: *Machine) void {
+                m.bootInfo().rsdp_addr = 0x150000 - 16;
+            }
+        }.rsdpHalfInReservedMemory,
+        // The U/S bit opens a page only if every level has it.
+        struct {
+            fn userBitOnOneLevel(m: *Machine) void {
+                m.leaf(kernel_virt).* |= user;
+                m.leaf(m.window() + info_at).* |= user;
+            }
+        }.userBitOnOneLevel,
+    };
+    for (allowed) |apply| {
+        var machine: Machine = undefined;
+        try machine.init();
+        defer machine.deinit();
+        apply(&machine);
+        for (checks.all) |check| {
+            var detail: checks.Detail = .{};
+            try check.run(&machine.handoff, &detail);
+        }
+    }
+}
