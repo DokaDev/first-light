@@ -8,7 +8,7 @@ FAST := $(if $(KVM),kvm,tcg)
 MACHINES := $(if $(KVM),kvm kvm:777 kvm:5120 kvm:256:none kvm:256:std:dirty) tcg tcg:5120 \
     $(if $(KVM),,tcg:777 tcg:256:none tcg:256:std:dirty)
 
-.PHONY: test check image unit measure run clean
+.PHONY: test check image unit breaks measure run clean
 
 # Build, boot once, compare the whole screen.
 test: image
@@ -25,6 +25,10 @@ image:
 unit:
 	$(DEV) tools/unit.sh
 
+# Break the loader and the probe in one place at a time and compare with the pinned result.
+breaks:
+	$(DEV) tests/break_test.py --accel $(FAST)
+
 measure: image
 	$(DEV) tests/measure.py $(if $(KVM),kvm) tcg
 
@@ -34,4 +38,4 @@ run: image
 	DEV_VNC_PORT=$(VNC_PORT) $(DEV) tools/run.sh
 
 clean:
-	rm -rf build/run build/reject build/measure build/disk.img build/nonce zig-out .zig-cache
+	rm -rf build/run build/reject build/break build/measure build/disk.img build/nonce zig-out .zig-cache

@@ -35,7 +35,7 @@ QUIET = 5  # Seconds without a line that count as silence. A good run needs 0.1 
 
 # How a run can end. Numbers are exit statuses of QEMU.
 PASSED, FAILED, RESET = 33, 35, 0
-REFUSED, SILENT = "none, the loader gave up", "none, the machine hangs"
+REFUSED, SILENT = "none, back in the firmware", "none, the machine hangs"
 
 ELF, MAP, PAGING = "loader/elf.zig", "loader/memory_map.zig", "loader/paging.zig"
 MAIN, FIRMWARE, CPU = "loader/main.zig", "loader/firmware.zig", "loader/cpu.zig"
@@ -301,6 +301,9 @@ def boot(image, out, accel, ram):
                 return reports + [f"nothing after {last}"], SILENT if status is None else status
             last = line.split()[0]
             if last == "LOADER_ERROR":
+                # The loader leaves the message on the screen for 3 seconds.
+                machine.deadline = time.monotonic() + 3 + QUIET
+                machine.line("BdsDxe: failed to start")
                 return reports + [line], REFUSED
             if last == "PANIC":
                 return reports + [line], machine.process.wait(10)
