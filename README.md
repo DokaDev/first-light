@@ -44,6 +44,7 @@ Linux on x86_64, podman, make. Tools are pinned in a container.
 ```sh
 make test      # build, boot once, compare the screen
 make check     # unit tests, KVM and TCG, several memory sizes, no display, broken kernels
+make breaks    # break loader and probe in one place at a time
 make run       # VNC on 127.0.0.1:5901
 make measure   # time per stage
 ```
