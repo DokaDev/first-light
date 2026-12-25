@@ -1,0 +1,4 @@
+*.zig linguist-language=Zig
+*.zon linguist-language=Zig
+*.bin binary
+assets/font/** linguist-vendored
