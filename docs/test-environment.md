@@ -1,0 +1,48 @@
+# Test environment
+
+The tools and the virtual PC are both pinned.
+
+## Tools: one container
+
+`./dev <command>` runs a command inside the container built from the [Containerfile](../container/Containerfile). The host needs only podman and make.
+
+| Pinned | How |
+|---|---|
+| Base image | Debian trixie, digest |
+| apt packages | Date on [snapshot.debian.org](https://snapshot.debian.org/) |
+| Compiler 0.17.1 | SHA-256 |
+
+The image tag is the hash of the `Containerfile`, so editing the file triggers a rebuild.
+Builds and tests run without network and within CPU and memory limits.
+
+## Virtual PC
+
+| Item | Value |
+|---|---|
+| Emulator | QEMU 10.0.13, `q35` |
+| Firmware | OVMF 2025.02. The settings store (VARS) is copied fresh for every boot |
+| Disk | 64 MiB image, GPT + FAT32. The same file can be written to a USB stick |
+| Exit signal | `isa-debug-exit`. The exit status for success is 33, which cannot be confused with an accidental 0 |
+| Screen | Captured with QMP `screendump` |
+
+QEMU's `fat:` feature (presents a folder as a disk) is not used, because its documentation says it is meant for testing ([QEMU documentation](https://www.qemu.org/docs/master/system/images.html)).
+
+## Why two accelerators
+
+- **KVM** runs on the real CPU. Fast, and the behaviour is the real one.
+- **TCG** emulates the CPU in software. Slow, but it works where KVM is missing, and as a different implementation it exposes code that works on only one of the two by accident.
+
+Both must pass before merging.
+
+## Caution: KVM inside a virtual machine
+
+On an AMD CPU, while a guest started with KVM inside a virtual machine is running, the outer virtual machine must not be saved or migrated. The result is undefined, and the outer operating system may stop ([kernel documentation](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html)).
+One of the reasons why QEMU is always shut down when a test ends or fails.
+
+## Guards against false passes
+
+- Every build gets a different value (nonce), so a test cannot pass when an older kernel was booted.
+- The expected screen is drawn again from the font source by code separate from the probe, and all pixels are compared.
+- Only exit status 33 is success. A silent shutdown or a timeout is a failure.
+- The test tools are tested too, with wrong screens and wrong lines (`tests/test_harness.py`).
+- Deliberately broken kernel files are booted to check that the loader gives a reason and refuses them (`tests/reject_test.py`).

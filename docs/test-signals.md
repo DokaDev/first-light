@@ -1,0 +1,80 @@
+# Boot test signals v1
+
+Contract between the loader (`loader/`), the small kernel that checks the state it is handed (`probe/`) and the automated test (`tests/`).
+
+## Serial
+
+COM1 (0x3F8), 115200 8N1. A line ends with `\n`. The test ignores whitespace and `\r` at both ends of a line.
+The firmware writes to the same port, so the test looks only at the part that starts with one of the words below. Everything is ASCII.
+
+| Order | Line | From | Meaning |
+|---|---|---|---|
+| 1 | `LOADER_START v1` | loader | Our code runs for the first time. Written to the UEFI console |
+| 2 | `KERNEL_START v1 nonce=<16 lowercase hex digits>` | probe | The kernel has been entered. The nonce is the value of this build |
+| 3 | `MEMMAP entries=<decimal> usable_kib=<decimal>` | probe | The memory map has been read |
+| 4 | `CHECK <name> ok` or `CHECK <name> FAIL <description>` | probe | One line for each check below, in the order of the table |
+| 5 | `TEXT <x> <y> <scale> <RRGGBB> <text>` | probe | Text drawn on the screen. One per line. The text runs to the end of the line |
+| 6 | `SCREEN_READY w=<decimal> h=<decimal> background=<RRGGBB>` | probe | Drawing is done. Without a framebuffer, or with one that is not 32 bpp: no line 5, and `SCREEN_NONE` instead |
+
+- The nonce is set with the build option `-Dnonce=`. The default is `0000000000000000`. It prevents a pass when a kernel from an earlier build was booted.
+- After line 6 the probe waits for serial input. It ends when it receives `Q` (0x51). Other bytes are ignored.
+- If the loader fails before the first call to ExitBootServices, it writes `LOADER_ERROR <description>` to the UEFI console and returns with an error status.
+- If the probe cannot go on, it writes `PANIC <description>` and ends with failure.
+
+## Checks
+
+The probe checks the promises of [boot-info.md](boot-info.md) in the state it was handed, before changing anything.
+
+| Name | What is checked |
+|---|---|
+| `boot_info` | `magic`, `major`, `minor`, `total_size`; undefined `flags` bits and `reserved` are 0 |
+| `segments` | `CS` = 0x08, `SS`/`DS`/`ES` = 0x10 |
+| `flags` | `IF` and `DF` in `RFLAGS` are 0 |
+| `stack` | At entry `RSP` modulo 16 is 8, the value at that location is 0, and the 64 KiB below are inside BootloaderReclaimable |
+| `control` | `CR0.WP`, `CR0.PG`, `CR4.PAE`, `EFER.LME`, `EFER.NXE` are 1, `CR4.LA57` is 0 |
+| `memory_map` | Sorted, no overlaps, 4 KiB aligned, no length 0, known `kind`, `reserved` is 0 |
+| `ownership` | The kernel is inside Kernel; the Kernel regions add up to `kernel_size`; BootInfo, the memory map, the raw UEFI map, the GDT and all page tables are inside BootloaderReclaimable |
+| `bss` | The part that was not in the file is filled with 0 |
+| `kernel_pages` | Every page of the kernel has exactly the permissions of its segment, is supervisor-only and has the right physical address |
+| `direct_map` | All regions of the promised kinds and the framebuffer are mapped at `hhdm_offset + physical address`, read/write, no execute, supervisor-only. Other regions are not in the direct map |
+| `framebuffer` | Size, `pitch`, `bpp` and masks are consistent with each other. Without a framebuffer all `fb_` fields are 0 |
+| `acpi` | Signature and checksum of the RSDP. Fails if `rsdp_addr` is 0 |
+| `efi_tables` | Signature of the system table; the size of the raw memory map is a multiple of the entry distance, and the entry version is 1 |
+| `memory_kinds` | Every page of the raw memory map is classified by the rules of [boot-info.md](boot-info.md) section 3. No memory missing from the raw map is reported as available |
+
+If any check fails, the probe still puts out all remaining lines and the screen, and then ends with failure.
+
+## Exit
+
+Through `isa-debug-exit` (port 0xF4, 32-bit write). The exit status of QEMU is `(value << 1) | 1`.
+
+| Result | Value written | Exit status |
+|---|---:|---:|
+| All checks passed, `Q` received | 0x10 | 33 |
+| A check failed (after receiving `Q`) or panic (immediately) | 0x11 | 35 |
+
+Any other exit status (including 0) and a timeout are failures. On a real PC without the device the write is ignored, and the probe halts with interrupts off.
+
+## Screen
+
+The font is Spleen 8x16. At scale `n`, one pixel of the font is drawn as `n`×`n`. Empty pixels of a character cell have the background colour.
+
+| Line | Position | Scale | Colour | Text |
+|---|---|---:|---|---|
+| Background | Whole screen | - | `102040` | - |
+| Title | (48, 48) | 4 | `FFFFFF` | `FIRST LIGHT` |
+| Body line `i` (from 0) | (48, 144 + 40`i`) | 2 | `C8D4E8` | See below |
+
+The body has five lines in this order. Names are left-aligned in 10 columns.
+
+```
+screen    1280x800, 32 bpp
+memory    230 MiB usable
+map       19 regions
+kernel    ffffffff80000000
+checks    14 of 14 passed
+```
+
+A line that does not fit on the screen completely is not drawn and not reported as `TEXT`.
+
+The test draws the `TEXT` lines separately from the font source (BDF) and compares the result with the **whole** captured screen, pixel by pixel. The drawing code is different on each side, so a mistake on one side does not stay hidden.
