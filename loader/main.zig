@@ -19,8 +19,8 @@ const kernel_path = std.unicode.utf8ToUtf16LeStringLiteral("\\boot\\kernel.elf")
 /// One page more than promised, so that the kernel finds 64 KiB below its first RSP.
 const stack_size = boot.min_stack_size + boot.page_size;
 
-/// Regions that may still appear in the memory map between measuring it and leaving.
-const spare_regions = 32;
+/// Entries that may still appear in the UEFI memory map between measuring it and leaving.
+const spare_descriptors = 32;
 
 pub const panic = std.debug.FullPanic(struct {
     fn panic(message: []const u8, _: ?usize) noreturn {
@@ -136,10 +136,10 @@ const Handoff = struct {
         errdefer firmware.free(services, stack);
 
         const measured = try services.getMemoryMapInfo();
-        const descriptors = measured.len + spare_regions;
+        const descriptors = measured.len + spare_descriptors;
         const raw_map = try firmware.allocate(services, descriptors * measured.descriptor_size);
         errdefer firmware.free(services, raw_map);
-        const regions = try firmware.allocate(services, (descriptors + 2) * @sizeOf(boot.MemoryRegion));
+        const regions = try firmware.allocate(services, memory_map.maxRegions(descriptors) * @sizeOf(boot.MemoryRegion));
         errdefer firmware.free(services, regions);
 
         var handoff: Handoff = .{
@@ -152,7 +152,7 @@ const Handoff = struct {
         };
         const converted = try handoff.convert(try firmware.memoryMap(services, raw_map));
         const tables = paging.tablesNeeded(converted, found.framebufferRange(), found.kernel.image.size) +
-            spare_regions * paging.tables_per_extra_region;
+            memory_map.maxRegions(spare_descriptors) * paging.tables_per_extra_region;
         handoff.tables = try firmware.allocate(services, tables * @sizeOf(paging.Table));
         errdefer firmware.free(services, handoff.tables);
 

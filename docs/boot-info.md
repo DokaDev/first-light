@@ -70,6 +70,8 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 
 - Entries are sorted by `base` and do not overlap. No entry has length 0. All entries are 4 KiB aligned.
 - Adjacent entries of the same kind may be merged. Addresses missing from the map count as Reserved.
+- Where entries of the UEFI map overlap, each page gets the most restrictive kind any of them gives it. From weakest to strongest: Usable, AcpiReclaimable, AcpiNvs, EfiRuntime, Unusable, Reserved. If LoaderCode/Data overlaps an entry of any type other than these two, the loader refuses to boot.
+- A UEFI entry that ends at or beyond 2^64 is left out.
 - UEFI ConventionalMemory and BootServicesCode/Data are Usable. The loader stops using the firmware's stack, GDT and page tables before it enters the kernel. Tables reached through `efi_system_table` (SMBIOS, for example) may lie in BootServicesData, so in Usable: copy them before allocating memory.
 - In LoaderCode/Data, only the part that holds the kernel is Kernel; the rest is BootloaderReclaimable.
 - BootInfo, the memory map, the raw UEFI map, the initial stack, the page tables and the GDT are placed in BootloaderReclaimable.

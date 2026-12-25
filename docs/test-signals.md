@@ -37,7 +37,7 @@ The probe checks the promises of [boot-info.md](boot-info.md) in the state it wa
 | `bss` | The part that was not in the file is filled with 0 |
 | `kernel_pages` | Every page of the kernel has exactly the permissions of its segment, is supervisor-only and has the right physical address |
 | `direct_map` | All regions of the promised kinds and the framebuffer are mapped at `hhdm_offset + physical address`, read/write, no execute, supervisor-only. Other regions are not in the direct map |
-| `framebuffer` | Size, `pitch`, `bpp` and masks are consistent with each other. Without a framebuffer all `fb_` fields are 0 |
+| `framebuffer` | Size, `pitch`, `bpp` and masks are consistent with each other. It does not overlap Usable, BootloaderReclaimable or Kernel. Without a framebuffer all `fb_` fields are 0 |
 | `acpi` | Signature and checksum of the RSDP, if the direct map covers it. Fails if `rsdp_addr` is 0 |
 | `efi_tables` | Signature of the system table; the size of the raw memory map is a multiple of the entry distance, and the entry version is 1 |
 | `memory_kinds` | Every page of the raw memory map is classified by the rules of [boot-info.md](boot-info.md) section 3. No memory missing from the raw map is reported as available |

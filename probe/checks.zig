@@ -331,6 +331,17 @@ fn framebuffer(handoff: *const Handoff, detail: *Detail) Failed!void {
         used |= mask;
     }
     if (used >> @intCast(info.fb_bpp) != 0) return detail.fail("masks use {x} at {d} bpp", .{ used, info.fb_bpp });
+
+    // Whoever uses that memory would draw on the screen, and the other way round.
+    for (0..handoff.regions.count()) |i| {
+        const region = handoff.regions.at(i);
+        switch (region.kind) {
+            Kind.usable, Kind.bootloader_reclaimable, Kind.kernel => {},
+            else => continue,
+        }
+        if (region.base < info.fb_addr +| info.fb_size and info.fb_addr < region.base +| region.length)
+            return detail.fail("overlaps {s} memory at {x}", .{ kindName(region.kind), region.base });
+    }
 }
 
 fn acpi(handoff: *const Handoff, detail: *Detail) Failed!void {
@@ -375,61 +386,85 @@ fn efiTables(handoff: *const Handoff, detail: *Detail) Failed!void {
 
 const UefiType = std.os.uefi.tables.MemoryType;
 
-/// One entry of the raw UEFI memory map.
-const Descriptor = struct { uefi_type: u32, base: u64, end: u64 };
-
-/// The raw map is the only witness for what the loader made of it. Compares ranges, not
-/// pages, so the size of the memory does not matter.
+/// The raw map is the only witness for what the loader made of it. Steps from one place
+/// where anything changes to the next, so the size of the memory does not matter.
 fn memoryKinds(handoff: *const Handoff, detail: *Detail) Failed!void {
     const info = handoff.info;
-    const regions = handoff.regions;
     const raw = handoff.read(info.efi_memmap_addr, info.efi_memmap_size) orelse
         return detail.fail("UEFI map at {x} is not in the direct map", .{info.efi_memmap_addr});
-    const stride = info.efi_desc_size;
-    if (stride < 40 or raw.len % stride != 0)
-        return detail.fail("UEFI map of {d} bytes cannot have entries of {d}", .{ raw.len, stride });
+    if (info.efi_desc_size < 40 or raw.len % info.efi_desc_size != 0)
+        return detail.fail("UEFI map of {d} bytes cannot have entries of {d}", .{ raw.len, info.efi_desc_size });
 
-    // Everything the firmware reported is listed as what it is.
-    for (0..raw.len / stride) |i| {
-        const entry = try readDescriptor(raw[i * stride ..], i, detail);
-        var phys = entry.base;
-        while (phys < entry.end) {
-            const wanted = documentedKind(entry.uefi_type, phys, info);
-            const found = regions.locate(phys);
-            // Reserved memory may be left out of the list.
-            if ((found.kind orelse Kind.reserved) != wanted.kind) return detail.fail(
+    var phys: u64 = 0;
+    while (phys != std.math.maxInt(u64)) {
+        const reported = try reportedAt(raw, phys, info, detail);
+        const listed = handoff.regions.locate(phys);
+        // What is not in the list is Reserved.
+        const kind = listed.kind orelse Kind.reserved;
+        if (reported.kind) |wanted| {
+            if (kind != wanted) return detail.fail(
                 "{x} is {s}, but UEFI type {d} must be {s}",
-                .{ phys, kindName(found.kind), entry.uefi_type, kindName(wanted.kind) },
+                .{ phys, kindName(listed.kind), reported.uefi_type, kindName(wanted) },
             );
-            phys += @min(found.left, wanted.left, entry.end - phys);
+        } else if (kind != Kind.reserved) {
+            return detail.fail("{x} is {s}, but not in the UEFI map", .{ phys, kindName(kind) });
         }
-    }
-
-    // Nothing is listed that the firmware did not report.
-    for (0..regions.count()) |i| {
-        const region = regions.at(i);
-        if (region.kind == Kind.reserved) continue;
-        const end = region.base +| region.length;
-        var phys = region.base;
-        while (phys < end) {
-            phys = for (0..raw.len / stride) |j| {
-                const entry = try readDescriptor(raw[j * stride ..], j, detail);
-                if (phys >= entry.base and phys < entry.end) break entry.end;
-            } else return detail.fail("{x} is {s}, but not in the UEFI map", .{ phys, kindName(region.kind) });
-        }
+        phys +|= @min(reported.left, listed.left);
     }
 }
 
-fn readDescriptor(bytes: []const u8, index: usize, detail: *Detail) Failed!Descriptor {
-    const base = std.mem.readInt(u64, bytes[8..16], .little);
-    const pages = std.mem.readInt(u64, bytes[24..32], .little);
-    // A walk with the wrong stride ends here soon.
-    if (base % page_size != 0 or pages > (std.math.maxInt(u64) - base) / page_size)
-        return detail.fail("UEFI map entry {d} makes no sense: {x}, {x} pages", .{ index, base, pages });
-    return .{
-        .uefi_type = std.mem.readInt(u32, bytes[0..4], .little),
-        .base = base,
-        .end = base + pages * page_size,
+/// What the raw map as a whole says about an address.
+const Reported = struct {
+    /// Null if no entry holds the address.
+    kind: ?u32,
+    /// The entry that decided it.
+    uefi_type: u32,
+    /// Bytes from the address for which the answer stays the same.
+    left: u64,
+};
+
+fn reportedAt(raw: []const u8, phys: u64, info: *const boot.BootInfo, detail: *Detail) Failed!Reported {
+    var result: Reported = .{ .kind = null, .uefi_type = undefined, .left = std.math.maxInt(u64) - phys };
+    for (0..raw.len / info.efi_desc_size) |i| {
+        const entry = raw[i * info.efi_desc_size ..];
+        const uefi_type = std.mem.readInt(u32, entry[0..4], .little);
+        const base = std.mem.readInt(u64, entry[8..16], .little);
+        const pages = std.mem.readInt(u64, entry[24..32], .little);
+        // An entry that ends beyond 64 bits does not count.
+        if (pages > (std.math.maxInt(u64) - base) / page_size) continue;
+        if (base % page_size != 0) return detail.fail("UEFI map entry {d} starts at {x}", .{ i, base });
+        const end = base + pages * page_size;
+
+        if (phys < base and base < end) result.left = @min(result.left, base - phys);
+        if (phys < base or phys >= end) continue;
+        const documented = documentedKind(uefi_type, phys, info);
+        result.left = @min(result.left, documented.left, end - phys);
+        if (result.kind) |other| {
+            if (isLoaderMemory(other) != isLoaderMemory(documented.kind)) return detail.fail(
+                "{x} is loader memory, but UEFI types {d} and {d} claim it",
+                .{ phys, result.uefi_type, uefi_type },
+            );
+            if (strictness(documented.kind) <= strictness(other)) continue;
+        }
+        result.kind = documented.kind;
+        result.uefi_type = uefi_type;
+    }
+    return result;
+}
+
+fn isLoaderMemory(kind: u32) bool {
+    return kind == Kind.kernel or kind == Kind.bootloader_reclaimable;
+}
+
+/// Entries that overlap: the page belongs to the one that allows the least.
+fn strictness(kind: u32) u8 {
+    return switch (kind) {
+        Kind.reserved => 5,
+        Kind.unusable => 4,
+        Kind.efi_runtime => 3,
+        Kind.acpi_nvs => 2,
+        Kind.acpi_reclaimable => 1,
+        else => 0,
     };
 }
 

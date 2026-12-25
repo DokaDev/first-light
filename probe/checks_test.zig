@@ -190,6 +190,11 @@ const Machine = struct {
         std.mem.writeInt(u64, descriptor[24..32], (end - base) / 4096, .little);
     }
 
+    fn setPages(self: *Machine, index: usize, pages: u64) void {
+        const descriptor = self.at([efi_stride]u8, efi_map_at + index * efi_stride);
+        std.mem.writeInt(u64, descriptor[24..32], pages, .little);
+    }
+
     fn map(self: *Machine, virt: u64, phys: u64, access: u64) void {
         self.leaf(virt).* = phys | access | present;
     }
@@ -601,6 +606,21 @@ const breaks = [_]Break{
             m.bootInfo().flags = 0;
         }
     }.f },
+    .{ .check = "framebuffer", .detail = "overlaps Usable memory at 200000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_addr = 0x1ff000;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "overlaps BootloaderReclaimable memory at 100000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_addr = 0x13f000;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "overlaps Kernel memory at 140000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_addr = 0x143000;
+        }
+    }.f },
     .{ .check = "acpi", .detail = "no RSDP", .apply = struct {
         fn f(m: *Machine) void {
             m.bootInfo().rsdp_addr = 0;
@@ -642,6 +662,29 @@ const breaks = [_]Break{
     .{ .check = "efi_tables", .detail = "is not a multiple of 48", .apply = struct {
         fn f(m: *Machine) void {
             m.bootInfo().efi_memmap_size += 40;
+        }
+    }.f },
+    // Entries that overlap, with the list as if they did not.
+    .{ .check = "memory_kinds", .detail = "16f000 is AcpiReclaimable, but UEFI type 10 must be AcpiNvs", .apply = struct {
+        fn f(m: *Machine) void {
+            m.setDescriptor(9, 10, 0x16f000, 0x180000);
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "150000 is Usable, but UEFI type 0 must be Reserved", .apply = struct {
+        fn f(m: *Machine) void {
+            m.setDescriptor(14, 7, 0x150000, 0x151000);
+            m.region(4).kind = Kind.usable;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "110000 is loader memory, but UEFI types 2 and 9 claim it", .apply = struct {
+        fn f(m: *Machine) void {
+            m.setDescriptor(14, 9, 0x110000, 0x111000);
+        }
+    }.f },
+    // Entry 1 ends beyond 64 bits, so nothing backs its part of the list.
+    .{ .check = "memory_kinds", .detail = "280000 is Usable, but not in the UEFI map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.setPages(1, 1 << 52);
         }
     }.f },
     .{ .check = "memory_kinds", .detail = "170000 is Usable, but UEFI type 10 must be AcpiNvs", .apply = struct {
@@ -699,9 +742,15 @@ const breaks = [_]Break{
             m.region(4).* = .{ .base = 0x80000000, .length = 0x1000, .kind = Kind.usable };
         }
     }.f },
-    .{ .check = "memory_kinds", .detail = "UEFI map entry 0 makes no sense", .apply = struct {
+    // Read from the wrong place, the entries end beyond 64 bits and do not count.
+    .{ .check = "memory_kinds", .detail = "0 is Usable, but not in the UEFI map", .apply = struct {
         fn f(m: *Machine) void {
             m.bootInfo().efi_memmap_addr += 8;
+        }
+    }.f },
+    .{ .check = "memory_kinds", .detail = "UEFI map entry 14 starts at fec00800", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u8, efi_map_at + 14 * efi_stride + 9).* = 8;
         }
     }.f },
     // 15 entries of 48 bytes are also 18 of 40, so the size alone does not give it away.
@@ -761,6 +810,33 @@ test "every check notices what it is for" {
     try testing.expect(std.mem.allEqual(bool, &seen, true));
 }
 
+test "two entries for the same memory: the stricter kind is the right one" {
+    var machine: Machine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const memory_kinds = for (checks.all) |check| {
+        if (std.mem.eql(u8, check.name, "memory_kinds")) break check;
+    } else unreachable;
+    // UEFI type and kind, weakest first.
+    const order = [_][2]u32{
+        .{ 7, Kind.usable },      .{ 9, Kind.acpi_reclaimable }, .{ 10, Kind.acpi_nvs },
+        .{ 6, Kind.efi_runtime }, .{ 8, Kind.unusable },         .{ 0, Kind.reserved },
+    };
+    for (order, 0..) |weak, i| {
+        for (order[i + 1 ..]) |strict| {
+            for ([_][2]u32{ .{ weak[0], strict[0] }, .{ strict[0], weak[0] } }) |types| {
+                machine.setDescriptor(12, types[0], 0x190000, 0x1a0000);
+                machine.setDescriptor(14, types[1], 0x190000, 0x1a0000);
+                var detail: checks.Detail = .{};
+                machine.region(8).kind = strict[1];
+                try memory_kinds.run(&machine.handoff, &detail);
+                machine.region(8).kind = weak[1];
+                try testing.expectError(error.CheckFailed, memory_kinds.run(&machine.handoff, &detail));
+            }
+        }
+    }
+}
+
 test "a wrong stride that fits the size is noticed by memory_kinds only" {
     var machine: Machine = undefined;
     try machine.init();
@@ -796,6 +872,37 @@ test "what the contract leaves open passes every check" {
                 m.bootInfo().rsdp_addr = 0x150000 - 16;
             }
         }.rsdpHalfInReservedMemory,
+        // Overlapping entries that the list resolves to the strictest kind, a duplicate, and
+        // an entry that ends beyond 64 bits.
+        struct {
+            fn overlapWithStricterKind(m: *Machine) void {
+                m.setDescriptor(9, 10, 0x16f000, 0x180000);
+                m.region(5).length -= 0x1000;
+                m.region(6).base -= 0x1000;
+                m.region(6).length += 0x1000;
+            }
+        }.overlapWithStricterKind,
+        struct {
+            fn sameEntryTwice(m: *Machine) void {
+                m.setDescriptor(14, 7, 0x280000, 0x400000);
+            }
+        }.sameEntryTwice,
+        struct {
+            fn entryBeyondTheEnd(m: *Machine) void {
+                m.setDescriptor(14, 7, 0x50000000, 0x50001000);
+                m.setPages(14, std.math.maxInt(u64));
+            }
+        }.entryBeyondTheEnd,
+        // Some displays use ordinary memory, which the firmware reserves for them.
+        struct {
+            fn framebufferInReservedMemory(m: *Machine) void {
+                m.bootInfo().fb_addr = 0x150000;
+                for (0..2) |i| {
+                    m.map(m.window() + 0x150000 + i * 4096, 0x150000 + i * 4096, write | no_execute);
+                    m.unmap(m.window() + framebuffer_at + i * 4096);
+                }
+            }
+        }.framebufferInReservedMemory,
         // The U/S bit opens a page only if every level has it.
         struct {
             fn userBitOnOneLevel(m: *Machine) void {

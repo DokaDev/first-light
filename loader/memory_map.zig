@@ -14,91 +14,104 @@ pub const Error = error{
     BadDescriptorSize,
     MemoryMapNotWholeDescriptors,
     MemoryRegionNotPageAligned,
-    MemoryRegionWraps,
     MemoryRegionsOverlap,
     TooManyMemoryRegions,
     KernelNotInLoaderMemory,
 };
 
-/// `regions` must have room for every descriptor and two more, because the kernel splits
-/// the region it lies in. Merging happens afterwards.
+/// The descriptors and the kernel have two ends each, and every region lies between two
+/// neighbouring ends.
+pub fn maxRegions(descriptors: usize) usize {
+    return 2 * descriptors + 1;
+}
+
+/// Goes from one end of a descriptor to the next, because nothing changes in between. That
+/// also gives sorted regions without overlaps. Quadratic, but a map has about a hundred
+/// descriptors.
 pub fn convert(raw: []const u8, stride: usize, kernel: Range, regions: []Region) Error![]Region {
     if (stride < descriptor_size) return error.BadDescriptorSize;
     if (raw.len % stride != 0) return error.MemoryMapNotWholeDescriptors;
 
-    var list: List = .{ .storage = regions };
-    var kernel_bytes: u64 = 0;
-    const kernel_end = kernel.base + kernel.length;
-    var offset: usize = 0;
-    while (offset < raw.len) : (offset += stride) {
-        const descriptor = raw[offset..][0..descriptor_size];
-        const kind = std.mem.readInt(u32, descriptor[0..4], .little);
-        const base = std.mem.readInt(u64, descriptor[8..16], .little);
-        const pages = std.mem.readInt(u64, descriptor[24..32], .little);
-        if (base % boot.page_size != 0) return error.MemoryRegionNotPageAligned;
-        const length = std.math.mul(u64, pages, boot.page_size) catch return error.MemoryRegionWraps;
-        const end = std.math.add(u64, base, length) catch return error.MemoryRegionWraps;
-
-        if (!isLoaderMemory(kind)) {
-            try list.append(base, end, kindOf(kind));
-            continue;
-        }
-        const inside_start = std.math.clamp(kernel.base, base, end);
-        const inside_end = std.math.clamp(kernel_end, base, end);
-        try list.append(base, inside_start, Kind.bootloader_reclaimable);
-        try list.append(inside_start, inside_end, Kind.kernel);
-        try list.append(inside_end, end, Kind.bootloader_reclaimable);
-        kernel_bytes += inside_end - inside_start;
-    }
-    if (kernel_bytes != kernel.length) return error.KernelNotInLoaderMemory;
-
-    const found = regions[0..list.count];
-    std.mem.sortUnstable(Region, found, {}, lowerBase);
-    return mergeSorted(found);
-}
-
-const List = struct {
-    storage: []Region,
-    count: usize = 0,
-
-    fn append(self: *List, base: u64, end: u64, kind: u32) Error!void {
-        if (base == end) return;
-        if (self.count == self.storage.len) return error.TooManyMemoryRegions;
-        self.storage[self.count] = .{ .base = base, .length = end - base, .kind = kind };
-        self.count += 1;
-    }
-};
-
-fn mergeSorted(regions: []Region) Error![]Region {
     var count: usize = 0;
-    for (regions) |region| {
+    var base: u64 = 0;
+    while (base != no_more) {
+        const found = try piece(raw, stride, base);
+        var kind = found.kind;
+        var end = found.end;
+        if (base < kernel.base) {
+            end = @min(end, kernel.base);
+        } else if (base - kernel.base < kernel.length) {
+            end = @min(end, kernel.base + kernel.length);
+            if (kind != Kind.bootloader_reclaimable) return error.KernelNotInLoaderMemory;
+            kind = Kind.kernel;
+        }
+        defer base = end;
+
+        const region: Region = .{ .base = base, .length = end - base, .kind = kind orelse continue };
         if (count > 0) {
             const last = &regions[count - 1];
-            const last_end = last.base + last.length;
-            if (region.base < last_end) return error.MemoryRegionsOverlap;
-            if (region.base == last_end and region.kind == last.kind) {
+            if (last.base + last.length == base and last.kind == region.kind) {
                 last.length += region.length;
                 continue;
             }
         }
+        if (count == regions.len) return error.TooManyMemoryRegions;
         regions[count] = region;
         count += 1;
     }
     return regions[0..count];
 }
 
-fn lowerBase(_: void, a: Region, b: Region) bool {
-    return a.base < b.base;
+const no_more = std.math.maxInt(u64);
+
+/// What the firmware says about `address`: null if nothing. The answer holds up to `end`.
+fn piece(raw: []const u8, stride: usize, address: u64) Error!struct { kind: ?u32, end: u64 } {
+    var kind: ?u32 = null;
+    var end: u64 = no_more;
+    var offset: usize = 0;
+    while (offset < raw.len) : (offset += stride) {
+        const descriptor = raw[offset..][0..descriptor_size];
+        const base = std.mem.readInt(u64, descriptor[8..16], .little);
+        const pages = std.mem.readInt(u64, descriptor[24..32], .little);
+        // No memory ends beyond 64 bits. Without the entry its pages count as Reserved.
+        const length = std.math.mul(u64, pages, boot.page_size) catch continue;
+        const entry_end = std.math.add(u64, base, length) catch continue;
+        if (base % boot.page_size != 0) return error.MemoryRegionNotPageAligned;
+
+        if (address < base) {
+            if (length > 0) end = @min(end, base);
+            continue;
+        }
+        if (address >= entry_end) continue;
+        end = @min(end, entry_end);
+        const other = kindOf(std.mem.readInt(u32, descriptor[0..4], .little));
+        kind = if (kind) |known| try stricter(known, other) else other;
+    }
+    return .{ .kind = kind, .end = end };
 }
 
-fn isLoaderMemory(uefi_type: u32) bool {
-    return uefi_type == 1 or uefi_type == 2;
+/// For a page that two entries claim. Our own stack and page tables lie in loader memory, so
+/// nobody else may claim that.
+fn stricter(a: u32, b: u32) Error!u32 {
+    if (a == b) return a;
+    const weakest_first = [_]u32{
+        Kind.usable,
+        Kind.acpi_reclaimable,
+        Kind.acpi_nvs,
+        Kind.efi_runtime,
+        Kind.unusable,
+        Kind.reserved,
+    };
+    const rank_a = std.mem.findScalar(u32, &weakest_first, a) orelse return error.MemoryRegionsOverlap;
+    const rank_b = std.mem.findScalar(u32, &weakest_first, b) orelse return error.MemoryRegionsOverlap;
+    return if (rank_a > rank_b) a else b;
 }
 
 /// UEFI types that are not listed stay Reserved: MMIO, persistent and unaccepted memory,
 /// and everything a newer specification or an OEM may add.
 fn kindOf(uefi_type: u32) u32 {
     return switch (uefi_type) {
+        1, 2 => Kind.bootloader_reclaimable, // loader code and data
         3, 4, 7 => Kind.usable, // boot services code and data, conventional memory
         5, 6 => Kind.efi_runtime,
         8 => Kind.unusable,
@@ -212,13 +225,101 @@ test "maps that cannot be trusted" {
 
     const unaligned = rawMap(48, &.{.{ 7, 0x1008, 1 }});
     try testing.expectError(error.MemoryRegionNotPageAligned, convert(&unaligned, 48, no_kernel, &storage));
-    const too_many_pages = rawMap(48, &.{.{ 7, 0x1000, std.math.maxInt(u64) }});
-    try testing.expectError(error.MemoryRegionWraps, convert(&too_many_pages, 48, no_kernel, &storage));
-    const past_the_end = rawMap(48, &.{.{ 7, 0xfffffffffffff000, 2 }});
-    try testing.expectError(error.MemoryRegionWraps, convert(&past_the_end, 48, no_kernel, &storage));
-    // Both orders, and the same kind: merging must not paper over an overlap.
-    inline for (.{ .{ 0x1000, 0x2000 }, .{ 0x2000, 0x1000 } }) |bases| {
-        const overlap = rawMap(48, &.{ .{ 7, bases[0], 2 }, .{ 7, bases[1], 2 } });
-        try testing.expectError(error.MemoryRegionsOverlap, convert(&overlap, 48, no_kernel, &storage));
+}
+
+test "entries that end beyond 64 bits are dropped" {
+    var storage: [9]Region = undefined;
+    const raw = rawMap(48, &.{
+        .{ 7, 0x1000, std.math.maxInt(u64) }, // the number of bytes does not fit
+        .{ 7, 0xfffffffffffff000, 1 }, // ends at 2^64
+        .{ 0, 0x8000000000000000, 1 << 51 },
+        .{ 10, 0x3000, 2 },
+    });
+    try expectRegions(&.{.{ 0x3000, 0x2000, Kind.acpi_nvs }}, try convert(&raw, 48, no_kernel, &storage));
+    // The last page that can be described.
+    const highest = rawMap(48, &.{.{ 7, 0xffffffffffffe000, 1 }});
+    try expectRegions(
+        &.{.{ 0xffffffffffffe000, 0x1000, Kind.usable }},
+        try convert(&highest, 48, no_kernel, &storage),
+    );
+    // Loader memory is no exception, and then the kernel lies nowhere.
+    const loader = rawMap(48, &.{.{ 2, 0x10000, std.math.maxInt(u64) }});
+    try testing.expectError(error.KernelNotInLoaderMemory, convert(&loader, 48, .{
+        .base = 0x10000,
+        .length = 0x1000,
+    }, &storage));
+}
+
+test "a page with several entries gets the strictest kind" {
+    var storage: [9]Region = undefined;
+    // Weakest first. The order of the entries must not matter.
+    const order = [_][2]u32{
+        .{ 7, Kind.usable },      .{ 9, Kind.acpi_reclaimable }, .{ 10, Kind.acpi_nvs },
+        .{ 5, Kind.efi_runtime }, .{ 8, Kind.unusable },         .{ 0, Kind.reserved },
+    };
+    inline for (order, 0..) |weak, i| {
+        inline for (order[i..]) |strict| {
+            inline for (.{ .{ weak, strict }, .{ strict, weak } }) |pair| {
+                const same = rawMap(48, &.{ .{ pair[0][0], 0x5000, 2 }, .{ pair[1][0], 0x5000, 2 } });
+                try expectRegions(&.{.{ 0x5000, 0x2000, strict[1] }}, try convert(&same, 48, no_kernel, &storage));
+            }
+        }
     }
+
+    // Both ends of the usable entry are claimed by others.
+    const ends = rawMap(48, &.{ .{ 7, 0x3000, 5 }, .{ 10, 0x1000, 3 }, .{ 6, 0x7000, 4 } });
+    try expectRegions(&.{
+        .{ 0x1000, 0x3000, Kind.acpi_nvs },
+        .{ 0x4000, 0x3000, Kind.usable },
+        .{ 0x7000, 0x4000, Kind.efi_runtime },
+    }, try convert(&ends, 48, no_kernel, &storage));
+
+    // A strict entry inside a weak one splits it, a weak one inside a strict one vanishes.
+    const inside = rawMap(48, &.{ .{ 7, 0x1000, 8 }, .{ 0, 0x3000, 2 }, .{ 8, 0x10000, 8 }, .{ 9, 0x12000, 1 } });
+    try expectRegions(&.{
+        .{ 0x1000, 0x2000, Kind.usable },
+        .{ 0x3000, 0x2000, Kind.reserved },
+        .{ 0x5000, 0x4000, Kind.usable },
+        .{ 0x10000, 0x8000, Kind.unusable },
+    }, try convert(&inside, 48, no_kernel, &storage));
+
+    // Three entries on the page at 0x3000.
+    const three = rawMap(48, &.{ .{ 9, 0x2000, 2 }, .{ 7, 0x1000, 5 }, .{ 10, 0x3000, 2 } });
+    try expectRegions(&.{
+        .{ 0x1000, 0x1000, Kind.usable },
+        .{ 0x2000, 0x1000, Kind.acpi_reclaimable },
+        .{ 0x3000, 0x2000, Kind.acpi_nvs },
+        .{ 0x5000, 0x1000, Kind.usable },
+    }, try convert(&three, 48, no_kernel, &storage));
+}
+
+test "nobody else may claim loader memory" {
+    var storage: [7]Region = undefined;
+    inline for (.{ 0, 3, 4, 5, 7, 8, 9, 10, 11 }) |other| {
+        inline for (.{ .{ 2, other }, .{ other, 2 } }) |types| {
+            const raw = rawMap(48, &.{ .{ types[0], 0x1000, 2 }, .{ types[1], 0x2000, 2 } });
+            try testing.expectError(error.MemoryRegionsOverlap, convert(&raw, 48, no_kernel, &storage));
+        }
+    }
+    // Loader code and data are the same kind, even with the kernel in the shared page.
+    const raw = rawMap(48, &.{ .{ 1, 0x1000, 2 }, .{ 2, 0x2000, 2 } });
+    try expectRegions(&.{
+        .{ 0x1000, 0x1000, Kind.bootloader_reclaimable },
+        .{ 0x2000, 0x1000, Kind.kernel },
+        .{ 0x3000, 0x1000, Kind.bootloader_reclaimable },
+    }, try convert(&raw, 48, .{ .base = 0x2000, .length = 0x1000 }, &storage));
+}
+
+test "no map needs more regions than promised" {
+    // The kernel alone splits one entry into three, and every strict entry inside a weak
+    // one adds two.
+    const one = rawMap(48, &.{.{ 2, 0x10000, 4 }});
+    const kernel: Range = .{ .base = 0x11000, .length = 0x1000 };
+    var storage: [maxRegions(4)]Region = undefined;
+    try testing.expectEqual(maxRegions(1), (try convert(&one, 48, kernel, storage[0..maxRegions(1)])).len);
+    const nested = rawMap(48, &.{
+        .{ 7, 0x1000, 9 },  .{ 0, 0x2000, 1 },
+        .{ 10, 0x4000, 1 }, .{ 2, 0x10000, 4 },
+    });
+    try testing.expectEqual(maxRegions(4) - 1, (try convert(&nested, 48, kernel, &storage)).len);
 }

@@ -7,8 +7,6 @@ The loader was compared with the source of Linux, EDK2 and Limine as of 2026-12-
 
 | Topic | This loader | Others |
 |---|---|---|
-| Overlapping memory map entries | Refuses to boot (`MemoryRegionsOverlap`) | Limine cuts the usable entry back and stops only if another entry lies inside it ([pmm.s2.c](https://github.com/limine-bootloader/limine/blob/6f9722ed66e47498626edc20fff88aaa8b1de85a/common/mm/pmm.s2.c#L124)) |
-| Memory map entry that ends beyond 2^64 | Refuses to boot (`MemoryRegionWraps`) | Linux drops the entry and reports a firmware bug ([efi.c](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/platform/efi/efi.c#L243)) |
 | Failed check without a serial port | The screen shows only how many passed | - |
 
 ## Same as others
@@ -16,6 +14,8 @@ The loader was compared with the source of Linux, EDK2 and Limine as of 2026-12-
 | Topic | This loader | Compared with |
 |---|---|---|
 | Several GOP handles | Of those with a usable framebuffer, the first that carries `EFI_CONSOLE_OUT_DEVICE_GUID`, otherwise the first | Linux does the same ([gop.c](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/firmware/efi/libstub/gop.c#L427)). In OVMF with two displays both carry it and the console splitter does not; with the mark removed from the first one the loader took the second |
+| Overlapping memory map entries | Each page gets the most restrictive kind. Refused only if loader memory is claimed by another entry | Limine cuts the usable entry back and stops if another entry lies inside it ([pmm.s2.c](https://github.com/limine-bootloader/limine/blob/6f9722ed66e47498626edc20fff88aaa8b1de85a/common/mm/pmm.s2.c#L124)) |
+| Memory map entry that ends at or beyond 2^64 | Dropped | Linux drops an entry that ends beyond 2^64 and reports a firmware bug ([efi.c](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/platform/efi/efi.c#L243)) |
 | Room for the memory map to grow | 32 entries | Linux: `EFI_MMAP_NR_SLACK_SLOTS` is 32 ([efistub.h](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/firmware/efi/libstub/efistub.h#L178)) |
 | `CR4` | Keeps `MCE`, sets `PAE`, clears the rest, `VMXE` and `CET` included | Linux masks it the same way and also keeps `LA57` ([head_64.S](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/head_64.S#L203)) |
 | Pixel size with `PixelBitMask` | Highest bit set in any mask, rounded up to bytes | EDK2 does the same ([FrameBufferBltLib.c](https://github.com/tianocore/edk2/blob/ad79787acf3995160bfb2656b2dfccc1658b52cb/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c#L88)) |
@@ -31,6 +31,11 @@ The loader was compared with the source of Linux, EDK2 and Limine as of 2026-12-
 - A panic in the probe goes to the serial port only.
 - A panel that is mounted sideways shows the picture sideways.
 - An NMI or machine check between the page table switch and the first `lidt` of the kernel resets the machine.
+
+## Seen in unit tests only
+
+- Refusing a map in which another entry claims loader memory.
+- Dropping an entry that ends at or beyond 2^64.
 
 ## Open
 

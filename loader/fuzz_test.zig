@@ -92,6 +92,109 @@ test "no kernel file makes the loader leave its memory" {
     try testing.expect(accepted > 1000);
 }
 
+test "overlapping entries give what a page by page model gives" {
+    const Kind = boot.Kind;
+    const Owner = enum { nobody, loader, others, both };
+    const pages = 48;
+    const stride = 40;
+    const most = 8;
+    var prng: Random.DefaultPrng = .init(4);
+    const random = prng.random();
+    var accepted: usize = 0;
+    var overlapping: usize = 0;
+    for (0..100_000) |_| {
+        var raw: [most * stride]u8 = @splat(0xee);
+        var kinds: [pages]?u32 = @splat(null);
+        var owners: [pages]Owner = @splat(.nobody);
+        const count = random.uintAtMost(usize, most);
+        const with_loader = random.boolean();
+        // Few pages and long entries, so that many overlap. Loader memory is mostly kept in
+        // the upper half and the rest in the lower one, or hardly any map would be accepted.
+        for (0..count) |i| {
+            const uefi_type = random.uintLessThan(u32, 16);
+            const is_loader = uefi_type == 1 or uefi_type == 2;
+            var first = random.uintLessThan(usize, pages / 2);
+            if (is_loader and random.uintLessThan(u8, 8) != 0) first += pages / 2;
+            const length = random.uintAtMost(usize, pages / 2 - 1);
+            const dropped = (is_loader and !with_loader) or random.uintLessThan(u8, 8) == 0;
+            const limit: usize = if (first < pages / 2 and !is_loader) pages / 2 else pages;
+            const end = @min(first + length, limit);
+
+            const descriptor = raw[i * stride ..][0..stride];
+            std.mem.writeInt(u32, descriptor[0..4], uefi_type, .little);
+            std.mem.writeInt(u64, descriptor[8..16], first * 0x1000, .little);
+            std.mem.writeInt(u64, descriptor[24..32], if (dropped)
+                (1 << 52) - first + random.uintLessThan(u64, 1 << 40)
+            else
+                end - first, .little);
+            if (dropped) continue;
+            for (first..end) |page| {
+                const owner: Owner = if (is_loader) .loader else .others;
+                if (kinds[page] != null) overlapping += 1;
+                owners[page] = if (owners[page] == .nobody or owners[page] == owner) owner else .both;
+                const kind = switch (uefi_type) {
+                    1, 2 => Kind.bootloader_reclaimable,
+                    3, 4, 7 => Kind.usable,
+                    5, 6 => Kind.efi_runtime,
+                    8 => Kind.unusable,
+                    9 => Kind.acpi_reclaimable,
+                    10 => Kind.acpi_nvs,
+                    else => Kind.reserved,
+                };
+                // A higher number is stricter, except for 0, Reserved, which is the strictest.
+                const known = kinds[page] orelse kind;
+                kinds[page] = if (known == 0 or kind == 0) 0 else @max(known, kind);
+            }
+        }
+
+        var kernel: memory_map.Range = .{ .base = 0, .length = 0 };
+        var kernel_fits = true;
+        if (random.boolean()) {
+            const first = random.uintLessThan(usize, pages);
+            const length = 1 + random.uintLessThan(usize, @min(pages - first, 6));
+            kernel = .{ .base = first * 0x1000, .length = length * 0x1000 };
+            for (first..first + length) |page| {
+                if (owners[page] == .loader) kinds[page] = Kind.kernel else kernel_fits = false;
+            }
+        }
+        const claimed_twice = std.mem.findScalar(Owner, &owners, .both) != null;
+
+        var storage: [memory_map.maxRegions(most)]boot.MemoryRegion = undefined;
+        const regions = memory_map.convert(
+            raw[0 .. count * stride],
+            stride,
+            kernel,
+            storage[0..memory_map.maxRegions(count)],
+        ) catch |err| {
+            try testing.expect(switch (err) {
+                error.MemoryRegionsOverlap => claimed_twice,
+                error.KernelNotInLoaderMemory => !kernel_fits,
+                else => false,
+            });
+            continue;
+        };
+        try testing.expect(!claimed_twice and kernel_fits);
+        accepted += 1;
+
+        var next: usize = 0;
+        var page: usize = 0;
+        while (page < pages) {
+            const first = page;
+            while (page < pages and kinds[page] == kinds[first]) page += 1;
+            const kind = kinds[first] orelse continue;
+            try testing.expect(next < regions.len);
+            try testing.expectEqual(boot.MemoryRegion{
+                .base = first * 0x1000,
+                .length = (page - first) * 0x1000,
+                .kind = kind,
+            }, regions[next]);
+            next += 1;
+        }
+        try testing.expectEqual(next, regions.len);
+    }
+    try testing.expect(accepted > 10_000 and overlapping > 100_000);
+}
+
 test "every random memory map is refused or mapped exactly" {
     var prng: Random.DefaultPrng = .init(2);
     const random = prng.random();
@@ -131,7 +234,7 @@ test "every random memory map is refused or mapped exactly" {
             if (random.uintLessThan(u8, 40) == 0) next += (1 + random.uintLessThan(u64, 700)) << 30;
         }
 
-        var storage: [most + 2]boot.MemoryRegion = undefined;
+        var storage: [memory_map.maxRegions(most)]boot.MemoryRegion = undefined;
         const regions = memory_map.convert(raw[0 .. count * stride], stride, kernel, &storage) catch |err| {
             // The room for it is what the caller promises, so this one is a mistake.
             try testing.expect(err != error.TooManyMemoryRegions);
