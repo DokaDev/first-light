@@ -39,9 +39,9 @@ def read_ppm(path):
 class Machine:
     """Use as a context manager. QEMU never outlives the block."""
 
-    def __init__(self, image, out, accel="kvm", memory=256, vga="std"):
+    def __init__(self, image, out, accel="kvm", memory=256, vga="std", ram="zeroed"):
         self.image, self.out = image, pathlib.Path(out)
-        self.accel, self.memory, self.vga = accel, memory, vga
+        self.accel, self.memory, self.vga, self.ram = accel, memory, vga, ram
         self.process, self.buffer = None, b""
 
     def __enter__(self):
@@ -51,6 +51,14 @@ class Machine:
         tmp = pathlib.Path(self.tmp.name)
         shutil.copy(OVMF / "OVMF_VARS_4M.fd", tmp / "vars.fd")  # no state survives a run
         flags, limit = ACCEL[self.accel]
+        machine = "q35"
+        if self.ram == "dirty":
+            with open(self.out / "ram", "wb") as ram:
+                for _ in range(self.memory):
+                    ram.write(b"\xaa" * (1 << 20))
+            machine += ",memory-backend=ram"
+            flags = flags + ["-object", f"memory-backend-file,id=ram,size={self.memory}M,"
+                                        f"mem-path={self.out}/ram,share=off"]
         self.serial_log = open(self.out / "serial.log", "wb")
         try:
             serial, qmp = self._listen(tmp / "serial"), self._listen(tmp / "qmp")
@@ -58,7 +66,7 @@ class Machine:
             self.deadline = self.started + limit
             with open(self.out / "qemu.log", "wb") as log:
                 self.process = subprocess.Popen([
-                    "qemu-system-x86_64", "-machine", "q35", *flags, "-m", str(self.memory),
+                    "qemu-system-x86_64", "-machine", machine, *flags, "-m", str(self.memory),
                     "-smp", "2", "-nodefaults", "-vga", self.vga, "-display", "none", "-no-reboot",
                     "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
                     "-drive", f"if=pflash,format=raw,unit=1,file={tmp}/vars.fd",
@@ -83,6 +91,7 @@ class Machine:
             self.process.kill()
             self.process.wait()
         self.serial_log.close()
+        (self.out / "ram").unlink(missing_ok=True)
         self.tmp.cleanup()
 
     @staticmethod
@@ -136,10 +145,16 @@ class Machine:
             data = self.serial.recv(4096)
             if not data:
                 raise Failure(f"the machine stopped before {' or '.join(words)} "
-                              f"(status {self.process.wait(5)})")
+                              f"(status {self._status()})")
             self.serial_log.write(data)
             self.serial_log.flush()
             self.buffer += data
+
+    def _status(self):
+        try:
+            return self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            return "unknown, QEMU is still running"
 
     def elapsed(self):
         return time.monotonic() - self.started

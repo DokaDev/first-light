@@ -10,7 +10,7 @@ import pathlib
 import statistics
 import sys
 
-from machine import ACCEL, ROOT, Machine
+from machine import ACCEL, ROOT, Failure, Machine
 
 STAGES = [("firmware: start of QEMU to LOADER_START", "LOADER_START"),
           ("loader: to KERNEL_START", "KERNEL_START"),
@@ -23,7 +23,9 @@ def measure(accel, image):
         for _, word in STAGES:
             machine.line(word)
             times.append(machine.elapsed())
-        machine.finish()
+        status = machine.finish()
+        if status != 33:
+            raise Failure(f"{accel}: exit status {status}, a failed boot is not measured")
     return [(b - a) * 1000 for a, b in zip(times, times[1:])] + [times[-1] * 1000]
 
 

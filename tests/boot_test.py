@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Boot the disk image and check everything docs/test-signals.md promises.
 
-    boot_test.py kvm tcg kvm:5120 tcg:256:none      accelerator[:MiB of RAM[:VGA device]]
+    boot_test.py kvm tcg:5120 kvm:256:none kvm:256:std:dirty
+
+A machine is ACCEL[:MIB[:VGA[:RAM]]]. RAM is "zeroed", as QEMU hands it out, or "dirty",
+filled with 0xAA like memory after a warm restart.
 
 Runs inside the toolchain container, all machines at the same time. Each one leaves
 serial.log, qemu.log and screen.png under build/run/.
@@ -17,7 +20,7 @@ import bdf
 from machine import ACCEL, ROOT, Failure, Machine
 
 CHECKS = ["boot_info", "segments", "flags", "stack", "control", "memory_map", "ownership", "bss",
-          "kernel_pages", "direct_map", "framebuffer", "acpi", "efi_tables"]
+          "kernel_pages", "direct_map", "framebuffer", "acpi", "efi_tables", "memory_kinds"]
 BACKGROUND, TITLE_COLOUR, BODY_COLOUR = "102040", "FFFFFF", "C8D4E8"
 EXIT_SUCCESS = 33
 
@@ -62,11 +65,11 @@ def check_memory(line, ram_mib):
 
 
 def boot(config, image, nonce, glyphs):
-    accel, memory, vga = config
-    out = ROOT / "build" / "run" / f"{accel}-{memory}-{vga}"
-    label = f"{accel}, {memory} MiB, vga {vga}"
+    accel, memory, vga, ram = config
+    out = ROOT / "build" / "run" / f"{accel}-{memory}-{vga}-{ram}"
+    label = f"{accel}, {memory} MiB, vga {vga}, {ram} RAM"
     try:
-        with Machine(image, out, accel, memory, vga) as machine:
+        with Machine(image, out, accel, memory, vga, ram) as machine:
             machine.line("LOADER_START")
             start = machine.line("KERNEL_START")
             if start != f"KERNEL_START v1 nonce={nonce}":
@@ -105,15 +108,17 @@ def boot(config, image, nonce, glyphs):
 
 
 def parse_config(text):
-    accel, memory, vga = (text.split(":") + ["256", "std"][len(text.split(":")) - 1:])[:3]
-    if accel not in ACCEL or not memory.isdigit() or vga not in ("std", "none"):
+    given = text.split(":")
+    fields = given + ["kvm", "256", "std", "zeroed"][len(given):]
+    if (len(fields) != 4 or fields[0] not in ACCEL or not fields[1].isdigit()
+            or fields[2] not in ("std", "none") or fields[3] not in ("zeroed", "dirty")):
         raise argparse.ArgumentTypeError(f"bad machine {text!r}")
-    return accel, int(memory), vga
+    return fields[0], int(fields[1]), fields[2], fields[3]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("machines", nargs="+", type=parse_config, metavar="ACCEL[:MIB[:VGA]]")
+    parser.add_argument("machines", nargs="+", type=parse_config, metavar="ACCEL[:MIB[:VGA[:RAM]]]")
     parser.add_argument("--image", type=pathlib.Path, default=ROOT / "build" / "disk.img")
     parser.add_argument("--nonce", help="default: the content of build/nonce")
     options = parser.parse_args()

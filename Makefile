@@ -5,7 +5,8 @@ VNC_PORT ?= 5901
 # Set KVM= (empty) on a machine without /dev/kvm.
 KVM ?= $(shell test -w /dev/kvm && echo yes)
 FAST := $(if $(KVM),kvm,tcg)
-MACHINES := $(if $(KVM),kvm kvm:777 kvm:5120 kvm:256:none) tcg tcg:5120 $(if $(KVM),,tcg:777 tcg:256:none)
+MACHINES := $(if $(KVM),kvm kvm:777 kvm:5120 kvm:256:none kvm:256:std:dirty) tcg tcg:5120 \
+    $(if $(KVM),,tcg:777 tcg:256:none tcg:256:std:dirty)
 
 .PHONY: test check image unit measure run clean
 

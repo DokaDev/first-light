@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The boot test must be able to fail: feed its checks wrong screens, lines and memory maps."""
+import argparse
 import pathlib
 import socket
 import time
@@ -66,9 +67,12 @@ class Lines(unittest.TestCase):
                 bt.parse_text(line)
 
     def test_machines(self):
-        self.assertEqual(bt.parse_config("kvm"), ("kvm", 256, "std"))
-        self.assertEqual(bt.parse_config("tcg:5120"), ("tcg", 5120, "std"))
-        self.assertEqual(bt.parse_config("tcg:256:none"), ("tcg", 256, "none"))
+        self.assertEqual(bt.parse_config("kvm"), ("kvm", 256, "std", "zeroed"))
+        self.assertEqual(bt.parse_config("tcg:5120"), ("tcg", 5120, "std", "zeroed"))
+        self.assertEqual(bt.parse_config("tcg:256:none:dirty"), ("tcg", 256, "none", "dirty"))
+        for text in ("", "xen", "kvm:big", "kvm:256:qxl", "kvm:256:std:clean", "kvm:1:std:dirty:x"):
+            with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
+                bt.parse_config(text)
 
 
 class SerialLines(unittest.TestCase):
