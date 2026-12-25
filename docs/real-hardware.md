@@ -3,7 +3,7 @@
 Everything so far ran in QEMU with OVMF. Nothing here has been tried on a real PC.
 The loader was compared with the source of Linux, EDK2 and Limine as of 2026-12-25.
 
-## Same as others
+## Compared
 
 | Topic | This loader | Compared with |
 |---|---|---|
