@@ -36,6 +36,9 @@ Built with `.safe`, the loader is 32 KB and still catches out-of-bounds accesses
 **Do not take firmware values directly as an enum. [source]**
 `PixelFormat` in the standard library is an enum with exactly four values. A fifth value from the firmware would be undefined behaviour, so it is read as a number and checked before use.
 
+**`handleProtocol` cannot see a protocol without an interface. [source]**
+Some protocols are only a mark on a handle and are installed with a null interface, `EFI_CONSOLE_OUT_DEVICE_GUID` in OVMF for example. `handleProtocol` then returns null, the same as for a protocol that is missing. `openProtocol` with `.test_protocol` tells the two apart.
+
 **A structure cannot be passed to inline assembly. [observed]**
 For instructions that read a structure from memory, such as `lgdt`, pass the address or use a `.S` file. The last step, which replaces the whole state, is kept separately in `loader/enter.S` so that the compiler has no chance to interfere.
 

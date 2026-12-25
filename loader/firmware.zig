@@ -71,23 +71,48 @@ pub fn readFile(services: *BootServices, path: [*:0]const u16) !File {
     return .{ .memory = memory, .size = size };
 }
 
-/// The first display whose pixels can be reached through memory, in the mode it is in;
-/// changing that is the kernel's decision. Null if there is none.
+/// A display whose pixels can be reached through memory, in the mode it is in; changing that
+/// is the kernel's decision. Preferably one that shows the text of the firmware, because
+/// a graphics card without a monitor can have a framebuffer too. Null if there is none.
 pub fn framebuffer(services: *BootServices) ?fb.Framebuffer {
     const handles = (services.locateHandleBuffer(.{ .by_protocol = &protocol.GraphicsOutput.guid }) catch
         null) orelse return null;
     defer services.freePool(@ptrCast(handles.ptr)) catch {};
+    var first: ?fb.Framebuffer = null;
     var reason: []const u8 = "PixelBltOnly";
     for (handles) |handle| {
         const graphics = (services.handleProtocol(protocol.GraphicsOutput, handle) catch null) orelse continue;
-        const found = describe(graphics.mode) catch |err| {
+        const described = describe(graphics.mode) catch |err| {
             reason = @errorName(err);
             continue;
         };
-        if (found) |usable| return usable;
+        const usable = described orelse continue;
+        if (isConsole(services, handle)) return usable;
+        if (first == null) first = usable;
     }
-    console.print("loader: no framebuffer on {d} graphics outputs: {s}\r\n", .{ handles.len, reason });
-    return null;
+    if (first == null)
+        console.print("loader: no framebuffer on {d} graphics outputs: {s}\r\n", .{ handles.len, reason });
+    return first;
+}
+
+/// Only a mark on the handle. Firmware may install it without an interface, and then
+/// `handleProtocol` returns null as if it were not there.
+const ConsoleOutDevice = opaque {
+    pub const guid: uefi.Guid = .{
+        .time_low = 0xd3b36f2c,
+        .time_mid = 0xd551,
+        .time_high_and_version = 0x11d4,
+        .clock_seq_high_and_reserved = 0x9a,
+        .clock_seq_low = 0x46,
+        .node = .{ 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+    };
+};
+
+fn isConsole(services: *BootServices, handle: uefi.Handle) bool {
+    _ = services.openProtocol(ConsoleOutDevice, handle, .{
+        .test_protocol = .{ .agent = uefi.handle, .controller = null },
+    }) catch return false;
+    return true;
 }
 
 fn describe(mode: *const protocol.GraphicsOutput.Mode) fb.Error!?fb.Framebuffer {
