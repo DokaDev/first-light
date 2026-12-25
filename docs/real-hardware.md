@@ -23,6 +23,7 @@ The loader was compared with the source of Linux, EDK2 and Limine as of 2026-12-
 - Firmware that runs with 5-level paging is refused.
 - The probe draws only on 32-bit pixels. With 16 or 24 bits the loader hands the framebuffer over, and the probe reports `SCREEN_NONE`.
 - A panic in the probe goes to the serial port only.
+- With AMD memory encryption the CPU has fewer physical address bits than CPUID `80000008` says (CPUID `8000001F` has the difference). `page_tables` reads only the first, so it does not notice those bits.
 - A panel that is mounted sideways shows the picture sideways.
 - An NMI or machine check between the page table switch and the first `lidt` of the kernel resets the machine.
 

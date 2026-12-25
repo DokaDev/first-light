@@ -34,6 +34,8 @@ QEMU's `fat:` feature (presents a folder as a disk) is not used, because its doc
 
 Both must pass before merging.
 
+Example of a difference: a PML4 entry with bit 8 set. With KVM on an AMD CPU the first access through it faults (exception 14, reserved bit). TCG accepts it. A loader with this mistake would work in every TCG run and reset an AMD PC. `page_tables` refuses the bit on both.
+
 ## Caution: KVM inside a virtual machine
 
 On an AMD CPU, while a guest started with KVM inside a virtual machine is running, the outer virtual machine must not be saved or migrated. The result is undefined, and the outer operating system may stop ([kernel documentation](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html)).
