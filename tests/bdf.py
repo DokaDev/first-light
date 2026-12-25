@@ -8,7 +8,7 @@ CELL_W, CELL_H = 8, 16
 
 def load(path=FONT):
     glyphs, code, rows = {}, None, None
-    for line in open(path, encoding="utf-8"):
+    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
         word, _, rest = line.strip().partition(" ")
         if word == "ENCODING":
             code = int(rest)

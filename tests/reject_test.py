@@ -5,6 +5,7 @@ and never jump into the kernel."""
 import argparse
 import concurrent.futures
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -103,6 +104,12 @@ def broken_kernels(good):
     ]
 
 
+def reason(line):
+    """The error in `LOADER_ERROR <stage>: <error>`; None for anything else, a panic included."""
+    found = re.fullmatch(r"LOADER_ERROR [^:]+: (\w+)", line)
+    return found and found[1]
+
+
 def check(case, loader, accel):
     name, expected, content = case
     work = ROOT / "build" / "reject" / name.replace(" ", "-")
@@ -123,7 +130,7 @@ def check(case, loader, accel):
         return False, f"FAIL {name}: {error}"
     finally:
         image.unlink()
-    if line.split(": ")[-1] != expected or not line.startswith("LOADER_ERROR"):
+    if reason(line) != expected:
         return False, f"FAIL {name}: expected {expected}, got {line!r}"
     return True, f"PASS {name}: {expected}"
 

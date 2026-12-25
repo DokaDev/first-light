@@ -70,7 +70,9 @@ def boot(config, image, nonce, glyphs):
     label = f"{accel}, {memory} MiB, vga {vga}, {ram} RAM"
     try:
         with Machine(image, out, accel, memory, vga, ram) as machine:
-            machine.line("LOADER_START")
+            loader = machine.line("LOADER_START")
+            if loader != "LOADER_START v1":
+                raise Failure(f"unknown loader: {loader!r}")
             start = machine.line("KERNEL_START")
             if start != f"KERNEL_START v1 nonce={nonce}":
                 raise Failure(f"not this build: {start!r}, expected nonce {nonce}")

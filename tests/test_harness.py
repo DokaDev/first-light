@@ -3,12 +3,16 @@
 import argparse
 import pathlib
 import socket
+import tempfile
 import time
 import types
 import unittest
+import unittest.mock
+import warnings
 
 import bdf
 import boot_test as bt
+import reject_test
 from machine import Failure, Machine
 
 GLYPHS = bdf.load()
@@ -99,6 +103,29 @@ class SerialLines(unittest.TestCase):
     def test_silence_and_early_exit_fail(self):
         with self.assertRaisesRegex(Failure, "stopped before KERNEL_START"):
             self.read(b"MEMMAP entries=1 usable_kib=1\nMY_KERNEL_START x\n", "KERNEL_START")
+
+    def test_only_a_reported_error_is_a_reason(self):
+        self.assertEqual(reject_test.reason("LOADER_ERROR checking \\boot\\kernel.elf: NotElf"), "NotElf")
+        for line in ("LOADER_ERROR checking \\boot\\kernel.elf: panic: NotElf",
+                     "KERNEL_START v1 nonce=1: NotElf", "LOADER_ERROR NotElf"):
+            with self.subTest(line=line):
+                self.assertIsNone(reject_test.reason(line))
+
+
+class Cleanup(unittest.TestCase):
+    def test_nothing_is_left_when_qemu_cannot_start(self):
+        with tempfile.TemporaryDirectory() as work, warnings.catch_warnings(record=True) as leaks:
+            warnings.simplefilter("always", ResourceWarning)
+            machine = Machine("disk.img", pathlib.Path(work) / "run", memory=1, ram="dirty")
+            with unittest.mock.patch("machine.subprocess.Popen", side_effect=OSError("no QEMU")), \
+                    self.assertRaisesRegex(OSError, "no QEMU"):
+                machine.__enter__()
+            left = sorted(p.name for p in machine.out.iterdir())
+            self.assertEqual(left, ["qemu.log", "serial.log"])
+            self.assertFalse(pathlib.Path(machine.tmp.name).exists())
+            self.assertTrue(all(file.fileno() == -1 for file in machine.files[1:]))
+            del machine
+        self.assertEqual([str(leak.message) for leak in leaks], [])
 
 
 if __name__ == "__main__":

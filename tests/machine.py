@@ -43,24 +43,25 @@ class Machine:
         self.image, self.out = image, pathlib.Path(out)
         self.accel, self.memory, self.vga, self.ram = accel, memory, vga, ram
         self.process, self.buffer = None, b""
+        self.files = []  # to be closed at the end
 
     def __enter__(self):
         shutil.rmtree(self.out, ignore_errors=True)
         self.out.mkdir(parents=True)
         self.tmp = tempfile.TemporaryDirectory()
-        tmp = pathlib.Path(self.tmp.name)
-        shutil.copy(OVMF / "OVMF_VARS_4M.fd", tmp / "vars.fd")  # no state survives a run
-        flags, limit = ACCEL[self.accel]
-        machine = "q35"
-        if self.ram == "dirty":
-            with open(self.out / "ram", "wb") as ram:
-                for _ in range(self.memory):
-                    ram.write(b"\xaa" * (1 << 20))
-            machine += ",memory-backend=ram"
-            flags = flags + ["-object", f"memory-backend-file,id=ram,size={self.memory}M,"
-                                        f"mem-path={self.out}/ram,share=off"]
-        self.serial_log = open(self.out / "serial.log", "wb")
         try:
+            tmp = pathlib.Path(self.tmp.name)
+            shutil.copy(OVMF / "OVMF_VARS_4M.fd", tmp / "vars.fd")  # no state survives a run
+            flags, limit = ACCEL[self.accel]
+            machine = "q35"
+            if self.ram == "dirty":
+                with open(self.out / "ram", "wb") as ram:
+                    for _ in range(self.memory):
+                        ram.write(b"\xaa" * (1 << 20))
+                machine += ",memory-backend=ram"
+                flags = flags + ["-object", f"memory-backend-file,id=ram,size={self.memory}M,"
+                                            f"mem-path={self.out}/ram,share=off"]
+            self.serial_log = self._keep(open(self.out / "serial.log", "wb"))
             serial, qmp = self._listen(tmp / "serial"), self._listen(tmp / "qmp")
             self.started = time.monotonic()
             self.deadline = self.started + limit
@@ -78,7 +79,7 @@ class Machine:
             self.serial = self._accept(serial)
             connection = self._accept(qmp)
             connection.settimeout(limit)
-            self.qmp = connection.makefile("rw")
+            self.qmp = self._keep(connection.makefile("rw"))
             json.loads(self.qmp.readline())  # greeting
             self.command("qmp_capabilities")
         except BaseException:
@@ -90,13 +91,20 @@ class Machine:
         if self.process and self.process.poll() is None:
             self.process.kill()
             self.process.wait()
-        self.serial_log.close()
+        for file in reversed(self.files):
+            try:
+                file.close()
+            except OSError:  # text for a QEMU that is gone
+                pass
         (self.out / "ram").unlink(missing_ok=True)
         self.tmp.cleanup()
 
-    @staticmethod
-    def _listen(path):
-        server = socket.socket(socket.AF_UNIX)
+    def _keep(self, file):
+        self.files.append(file)
+        return file
+
+    def _listen(self, path):
+        server = self._keep(socket.socket(socket.AF_UNIX))
         server.bind(str(path))
         server.listen(1)
         return server
@@ -104,7 +112,7 @@ class Machine:
     def _accept(self, server):
         while time.monotonic() < self.deadline:
             if select.select([server], [], [], 0.1)[0]:
-                return server.accept()[0]
+                return self._keep(server.accept()[0])
             if self.process.poll() is not None:
                 raise Failure(f"QEMU exited at startup with status {self.process.returncode}, "
                               f"see {self.out}/qemu.log")
