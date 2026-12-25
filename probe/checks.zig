@@ -9,6 +9,7 @@ const Regions = @import("regions.zig").Regions;
 const Walker = @import("page_walk.zig").Walker;
 
 const page_size = boot.page_size;
+const upper_half: u64 = 0xffff800000000000;
 
 /// Everything the checks look at. The unit tests build one by hand.
 pub const Handoff = struct {
@@ -31,12 +32,24 @@ pub const Handoff = struct {
         return virt -% self.info.hhdm_offset;
     }
 
+    /// Low addresses are the loader's business. In the upper half there is the direct map, which
+    /// has a check of its own, and the kernel.
+    fn mayMap(self: *const Handoff, virt: u64, length: u64) bool {
+        if (virt < upper_half) return true;
+        if (virt < boot.min_kernel_address) return virt >= self.info.hhdm_offset;
+        const image = self.image;
+        const size = std.mem.alignForward(u64, image.end - image.code, page_size);
+        return virt >= image.code and virt - image.code < size and length <= size - (virt - image.code);
+    }
+
     fn framebufferPages(self: *const Handoff) struct { base: u64, end: u64 } {
         if (self.info.flags & boot.flag_framebuffer == 0) return .{ .base = 0, .end = 0 };
+        // An end that no page can have is for the framebuffer check to report.
         const start = self.info.fb_addr;
+        const last_page = std.math.maxInt(u64) - (page_size - 1);
         return .{
             .base = start - start % page_size,
-            .end = std.mem.alignForward(u64, start +| self.info.fb_size, page_size),
+            .end = std.mem.alignForward(u64, @min(start +| self.info.fb_size, last_page), page_size),
         };
     }
 };
@@ -93,6 +106,8 @@ pub const all = [_]Check{
 
 fn bootInfo(handoff: *const Handoff, detail: *Detail) Failed!void {
     const info = handoff.info;
+    const address = handoff.state.rdi;
+    if (address % @alignOf(boot.BootInfo) != 0) return detail.fail("address {x} is not 8-byte aligned", .{address});
     if (info.magic != boot.magic) return detail.fail("magic is {x}", .{info.magic});
     if (info.major != boot.major) return detail.fail("major is {d}", .{info.major});
     // A later minor version may only append fields.
@@ -177,13 +192,19 @@ fn pageTables(handoff: *const Handoff, detail: *Detail) Failed!void {
                 "{s} entry for {x} leads to a table at {x}, outside the direct map",
                 .{ name, entry.virt, table },
             );
-        } else if (entry.user) return detail.fail("{x} is open to user mode", .{entry.virt});
+        } else {
+            if (entry.user) return detail.fail("{x} is open to user mode", .{entry.virt});
+            if (!handoff.mayMap(entry.virt, @as(u64, 1) << @backingInt(entry.level)))
+                return detail.fail("{x} is mapped, but belongs to neither the direct map nor the kernel", .{entry.virt});
+        }
     }
 }
 
 fn memoryMap(handoff: *const Handoff, detail: *Detail) Failed!void {
     const regions = handoff.regions;
     if (regions.count() == 0) return detail.fail("no entries", .{});
+    const address = handoff.info.memmap_addr;
+    if (address % @alignOf(boot.MemoryRegion) != 0) return detail.fail("address {x} is not 8-byte aligned", .{address});
     var last_end: u64 = 0;
     for (0..regions.count()) |i| {
         const region = regions.at(i);
@@ -209,28 +230,54 @@ fn ownership(handoff: *const Handoff, detail: *Detail) Failed!void {
     if (kernel_total != info.kernel_size)
         return detail.fail("{x} bytes are Kernel, but the kernel has {x}", .{ kernel_total, info.kernel_size });
 
-    const Thing = struct { []const u8, u64, u64 };
-    for ([_]Thing{
-        .{ "BootInfo", handoff.physical(handoff.state.rdi), info.total_size },
-        .{ "memory map", info.memmap_addr, regions.bytes.len },
-        .{ "UEFI memory map", info.efi_memmap_addr, info.efi_memmap_size },
-        .{ "GDT", handoff.physical(handoff.gdt.base), @as(u64, handoff.gdt.limit) + 1 },
-    }) |thing| {
-        const name, const base, const length = thing;
-        if (!regions.covers(base, length, &.{Kind.bootloader_reclaimable}))
-            return detail.fail("{s} at {x}+{x} is not BootloaderReclaimable", .{ name, base, length });
+    const top_of_stack = handoff.physical(handoff.state.rsp);
+    const things = [_]Thing{
+        .{ .name = "BootInfo", .base = handoff.physical(handoff.state.rdi), .length = info.total_size },
+        .{ .name = "memory map", .base = info.memmap_addr, .length = regions.bytes.len },
+        .{ .name = "UEFI memory map", .base = info.efi_memmap_addr, .length = info.efi_memmap_size },
+        .{ .name = "GDT", .base = handoff.physical(handoff.gdt.base), .length = @as(u64, handoff.gdt.limit) + 1 },
+        // Where it lies is for the stack check. What lies in it would be overwritten.
+        .{
+            .name = "stack",
+            .base = top_of_stack -| boot.min_stack_size,
+            .length = @min(top_of_stack, boot.min_stack_size) + 8,
+        },
+    };
+    for (things, 0..) |thing, i| {
+        if (i < things.len - 1 and !regions.covers(thing.base, thing.length, &.{Kind.bootloader_reclaimable}))
+            return detail.fail("{s} at {x}+{x} is not BootloaderReclaimable", .{ thing.name, thing.base, thing.length });
+        try thing.apartFrom(things[0..i], detail);
     }
 
-    try ownedTable(regions, handoff.walker.top(), detail);
+    try ownedTable(regions, &things, handoff.walker.top(), detail);
     var entries = handoff.walker.entries();
     while (entries.next()) |entry| {
-        if (entry.table) |table| try ownedTable(regions, table, detail);
+        if (entry.table) |table| try ownedTable(regions, &things, table, detail);
     }
 }
 
-fn ownedTable(regions: Regions, table: u64, detail: *Detail) Failed!void {
+/// Something that the loader left behind, by its physical address.
+const Thing = struct {
+    name: []const u8,
+    base: u64,
+    length: u64,
+
+    fn apartFrom(self: Thing, others: []const Thing, detail: *Detail) Failed!void {
+        for (others) |other| {
+            if (self.base < other.base +| other.length and other.base < self.base +| self.length) return detail.fail(
+                "{s} at {x}+{x} overlaps the {s} at {x}+{x}",
+                .{ self.name, self.base, self.length, other.name, other.base, other.length },
+            );
+        }
+    }
+};
+
+/// Two entries may lead to the same table. It is still one table, and what it maps is checked
+/// at both places.
+fn ownedTable(regions: Regions, things: []const Thing, table: u64, detail: *Detail) Failed!void {
     if (!regions.covers(table, page_size, &.{Kind.bootloader_reclaimable}))
         return detail.fail("page table at {x} is not BootloaderReclaimable", .{table});
+    try (Thing{ .name = "page table", .base = table, .length = page_size }).apartFrom(things, detail);
 }
 
 fn bss(handoff: *const Handoff, detail: *Detail) Failed!void {
@@ -327,6 +374,8 @@ fn framebuffer(handoff: *const Handoff, detail: *Detail) Failed!void {
         return;
     }
     if (info.fb_addr == 0) return detail.fail("fb_addr is 0", .{});
+    if (!handoff.walker.isPhysical(info.fb_addr, info.fb_size))
+        return detail.fail("{x}+{x} is not physical memory", .{ info.fb_addr, info.fb_size });
     if (info.fb_width == 0 or info.fb_height == 0)
         return detail.fail("size is {d}x{d}", .{ info.fb_width, info.fb_height });
     if (info.fb_bpp == 0 or info.fb_bpp > 32 or info.fb_bpp % 8 != 0)
@@ -347,20 +396,25 @@ fn framebuffer(handoff: *const Handoff, detail: *Detail) Failed!void {
     if (used >> @intCast(info.fb_bpp) != 0) return detail.fail("masks use {x} at {d} bpp", .{ used, info.fb_bpp });
 
     // Whoever uses that memory would draw on the screen, and the other way round.
-    for (0..handoff.regions.count()) |i| {
-        const region = handoff.regions.at(i);
-        switch (region.kind) {
-            Kind.usable, Kind.bootloader_reclaimable, Kind.kernel => {},
-            else => continue,
-        }
-        if (region.base < info.fb_addr +| info.fb_size and info.fb_addr < region.base +| region.length)
-            return detail.fail("overlaps {s} memory at {x}", .{ kindName(region.kind), region.base });
-    }
+    const other_owners = [_]u32{ Kind.usable, Kind.bootloader_reclaimable, Kind.kernel };
+    if (handoff.regions.overlapping(info.fb_addr, info.fb_size, &other_owners)) |region|
+        return detail.fail("overlaps {s} memory at {x}", .{ kindName(region.kind), region.base });
 }
 
 fn acpi(handoff: *const Handoff, detail: *Detail) Failed!void {
     const address = handoff.info.rsdp_addr;
     if (address == 0) return detail.fail("no RSDP", .{});
+    if (try configuredRsdp(handoff, detail)) |wanted| {
+        if (address != wanted.address) return detail.fail(
+            "rsdp_addr is {x}, but UEFI has the ACPI {s} table at {x}",
+            .{ address, wanted.version, wanted.address },
+        );
+    } else {
+        // Nothing to compare with, but these cannot be right.
+        if (!handoff.walker.isPhysical(address, 1)) return detail.fail("{x} is not physical memory", .{address});
+        if (handoff.regions.extent(address, &direct_kinds) != 0 and handoff.read(address, 1) == null)
+            return detail.fail("{x} is not mapped", .{address});
+    }
     const old_size = 20;
     // Some PCs keep it in Reserved memory, which is rightly not in the direct map.
     const old = handoff.read(address, old_size) orelse return;
@@ -375,6 +429,29 @@ fn acpi(handoff: *const Handoff, detail: *Detail) Failed!void {
     const whole = (if (length < new_size or length > page_size) null else handoff.read(address, length)) orelse
         return detail.fail("RSDP length is {d}", .{length});
     if (sum(whole) != 0) return detail.fail("checksum of all {d} bytes is {x}", .{ length, sum(whole) });
+}
+
+const Rsdp = struct { version: []const u8, address: u64 };
+
+/// What the firmware says, or null if its table is out of reach.
+fn configuredRsdp(handoff: *const Handoff, detail: *Detail) Failed!?Rsdp {
+    // UEFI specification section 4.3: NumberOfTableEntries, then ConfigurationTable.
+    const fields = handoff.read(handoff.info.efi_system_table +| 104, 16) orelse return null;
+    const count = std.mem.readInt(u64, fields[0..8], .little);
+    const table = handoff.read(std.mem.readInt(u64, fields[8..16], .little), count *| 24) orelse return null;
+    // As they are in memory: the first three parts of a GUID are little-endian.
+    const versions = .{
+        .{ "2.0", "\x71\xe8\x68\x88\xf1\xe4\xd3\x11\xbc\x22\x00\x80\xc7\x3c\x88\x81" },
+        .{ "1.0", "\x30\x2d\x9d\xeb\x88\x2d\xd3\x11\x9a\x16\x00\x90\x27\x3f\xc1\x4d" },
+    };
+    inline for (versions) |version| {
+        for (0..table.len / 24) |i| {
+            const entry = table[i * 24 ..][0..24];
+            if (std.mem.eql(u8, entry[0..16], version[1]))
+                return .{ .version = version[0], .address = std.mem.readInt(u64, entry[16..24], .little) };
+        }
+    }
+    return detail.fail("UEFI has no ACPI table", .{});
 }
 
 fn sum(bytes: []const u8) u8 {

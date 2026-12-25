@@ -54,7 +54,7 @@ export fn probe_main() callconv(.c) noreturn {
         }
     }
 
-    draw(handoff.info, .{
+    draw(handoff, .{
         .width = handoff.info.fb_width,
         .height = handoff.info.fb_height,
         .bpp = handoff.info.fb_bpp,
@@ -69,10 +69,15 @@ export fn probe_main() callconv(.c) noreturn {
     cpu.exit(if (failures == 0) .success else .failure);
 }
 
+var boot_info: boot.BootInfo = undefined;
+
 /// Reads as much of the handoff as the checks need. Stops where docs/boot-info.md says
 /// that a kernel must, and where going on would mean following a wild pointer.
 fn accept() checks.Handoff {
-    const info: *const boot.BootInfo = @ptrFromInt(entry_state.rdi);
+    // A copy, because the original may be misaligned, which is for a check to report.
+    const original: *align(1) const boot.BootInfo = @ptrFromInt(entry_state.rdi);
+    boot_info = original.*;
+    const info = &boot_info;
     if (info.magic != boot.magic) fail.stop("boot info at {x}: magic is {x}", .{ entry_state.rdi, info.magic });
     if (info.major != boot.major) fail.stop("boot info: major is {d}", .{info.major});
     if (info.total_size < @sizeOf(boot.BootInfo)) fail.stop("boot info: total_size is {d}", .{info.total_size});
@@ -105,8 +110,8 @@ fn accept() checks.Handoff {
     };
 }
 
-fn draw(info: *const boot.BootInfo, facts: first_screen.Facts) void {
-    const screen = Screen.init(info, info.hhdm_offset +% info.fb_addr) orelse {
+fn draw(handoff: checks.Handoff, facts: first_screen.Facts) void {
+    const screen = usableScreen(handoff) orelse {
         serial.print("SCREEN_NONE\n", .{});
         return;
     };
@@ -120,6 +125,17 @@ fn draw(info: *const boot.BootInfo, facts: first_screen.Facts) void {
     serial.print("SCREEN_READY w={d} h={d} background={X:0>6}\n", .{
         screen.width, screen.height, first_screen.background,
     });
+}
+
+/// Null also if drawing would fault, or hit the probe itself or its page tables. The checks
+/// have reported that by now.
+fn usableScreen(handoff: checks.Handoff) ?Screen {
+    const info = handoff.info;
+    const address = info.hhdm_offset +% info.fb_addr;
+    const vital = [_]u32{ boot.Kind.kernel, boot.Kind.bootloader_reclaimable };
+    if (!handoff.walker.isWritable(address, info.fb_size) or
+        handoff.regions.overlapping(info.fb_addr, info.fb_size, &vital) != null) return null;
+    return Screen.init(info, address);
 }
 
 /// Without a serial port nobody can ask, and the screen simply stays.

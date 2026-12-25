@@ -65,14 +65,33 @@ pub const Walker = struct {
         return self.translate(virt, .checked);
     }
 
-    /// Whether every byte can be read.
+    /// Whether every byte can be read. Never true for a range that starts at address 0, where
+    /// no pointer can point, or that goes on there after the end of the address space.
     pub fn isMapped(self: Walker, virt: u64, length: u64) bool {
+        return self.allows(virt, length, .read);
+    }
+
+    pub fn isWritable(self: Walker, virt: u64, length: u64) bool {
+        return self.allows(virt, length, .write);
+    }
+
+    fn allows(self: Walker, virt: u64, length: u64, access: enum { read, write }) bool {
+        if (virt == 0 or length > 0 -% virt) return false;
         var done: u64 = 0;
-        while (done < length) switch (self.lookup(virt +% done)) {
-            .page => |page| done += page.left,
+        while (done < length) switch (self.lookup(virt + done)) {
+            .page => |page| {
+                if (access == .write and !page.writable) return false;
+                done += page.left;
+            },
             .hole => return false,
         };
         return true;
+    }
+
+    /// Whether this CPU has physical addresses for all of it.
+    pub fn isPhysical(self: Walker, base: u64, length: u64) bool {
+        const end = @as(u64, 1) << self.address_bits;
+        return base < end and length <= end - base;
     }
 
     /// Whether the direct map leads to this table. Finding that out takes the tables of the
@@ -381,6 +400,39 @@ test "user access takes the bit on every level, a memory type the bits of one" {
     try testing.expectEqual(0, walker.topCache());
     walker.cr3 |= 0xfff;
     try testing.expectEqual(entry_write_through | entry_cache_disable, walker.topCache());
+}
+
+test "ranges at the ends of the address space" {
+    var memory: TestTables = undefined;
+    memory.init();
+    // The first and the last page of the address space.
+    memory.tables[0][0] = TestTables.at(1) | open;
+    memory.tables[0][511] = TestTables.at(1) | open;
+    memory.tables[1][0] = TestTables.at(2) | open;
+    memory.tables[1][511] = TestTables.at(2) | open;
+    memory.tables[2][0] = TestTables.at(3) | open;
+    memory.tables[2][511] = TestTables.at(3) | open;
+    memory.tables[3][0] = 0x1000 | open;
+    memory.tables[3][511] = 0x2000 | entry_present;
+    const walker = memory.walker();
+    const last = 0 -% @as(u64, 4096);
+    try testing.expect(walker.lookup(0) == .page);
+    try testing.expect(walker.isMapped(last, 4096));
+    try testing.expect(walker.isMapped(last + 4095, 1));
+    try testing.expect(!walker.isMapped(last, 4097));
+    try testing.expect(!walker.isMapped(last + 4095, 2));
+    try testing.expect(!walker.isMapped(last, std.math.maxInt(u64)));
+    try testing.expect(!walker.isMapped(0, 1));
+    try testing.expect(walker.isMapped(1, 4095));
+
+    try testing.expect(walker.isWritable(1, 4095));
+    try testing.expect(!walker.isWritable(last, 1));
+
+    try testing.expect(walker.isPhysical(0, 1 << 48));
+    try testing.expect(walker.isPhysical((1 << 48) - 1, 1));
+    try testing.expect(!walker.isPhysical((1 << 48) - 1, 2));
+    try testing.expect(!walker.isPhysical(1 << 48, 0));
+    try testing.expect(!walker.isPhysical(1, std.math.maxInt(u64)));
 }
 
 test "reserved bits of every kind of entry" {

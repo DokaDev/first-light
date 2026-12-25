@@ -57,6 +57,16 @@ pub const Regions = struct {
         return true;
     }
 
+    /// The first region of one of these kinds that shares memory with the range.
+    pub fn overlapping(self: Regions, base: u64, length: u64, kinds: []const u32) ?Region {
+        for (0..self.count()) |i| {
+            const region = self.at(i);
+            if (region.base < base +| length and base < region.base +| region.length and
+                std.mem.findScalar(u32, kinds, region.kind) != null) return region;
+        }
+        return null;
+    }
+
     pub fn total(self: Regions, kind: u32) u64 {
         var sum: u64 = 0;
         for (0..self.count()) |i| {

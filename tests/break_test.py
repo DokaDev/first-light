@@ -78,7 +78,7 @@ class Break:
     reports: list = ()  # the lines that are not a passed check; <hex> and <n> are any number
     unnoticed: str = ""  # why no check fails
     ram: str = "zeroed"
-    drawn: bool = True  # False if the break makes the probe draw in the wrong place
+    screen: str = "right"  # "wrong": drawn in another place. "none": nothing to draw on
 
 
 INTACT = Break("nothing broken", [], PASSED)
@@ -141,12 +141,17 @@ BREAKS = [
     Break("framebuffer not in the direct map",
           [(MAIN, "space.mapDirect(regions, self.found.framebufferRange())",
             "space.mapDirect(regions, null)")],
-          FAILED, ["CHECK direct_map FAIL <hex> is not mapped",
-                   "PANIC exception 14 error=2 rip=<hex> cr2=<hex>"]),
+          FAILED, ["CHECK direct_map FAIL <hex> is not mapped"], screen="none"),
     Break("last page of .bss not mapped",
           [(PAGING, "            segment.mappedSize(),\n",
             "            segment.mappedSize() - @as(u64, if (segment.write) 4096 else 0),\n")],
           FAILED, ["PANIC exception 14 error=0 rip=<hex> cr2=<hex>"]),
+    Break("writable and executable page beside the kernel",
+          [(MAIN, "        return space;\n",
+            "        try space.map(0xffffffff90000000, code.base, 4096, "
+            ".{ .write = true, .execute = true }, .small_pages);\n        return space;\n")],
+          FAILED, ["CHECK page_tables FAIL ffffffff90000000 is mapped, but belongs to neither the "
+                   "direct map nor the kernel"]),
     Break("switch code not mapped in the new tables",
           [(MAIN, "        try space.map(code.base, code.base, code.length, "
                   ".{ .write = false, .execute = true }, .small_pages);\n", "        _ = code;\n")],
@@ -189,6 +194,14 @@ BREAKS = [
     Break("memory map not sorted",
           [(MAP, RESULT, "    std.mem.reverse(Region, regions[0..count]);\n" + RESULT)],
           FAILED, ["CHECK memory_map FAIL entry 1 at <hex> starts before <hex>"]),
+    Break("memory map 4 bytes off",
+          [(MAIN, "        info.memmap_addr = @intFromPtr(regions.ptr);\n", """\
+        const old: [*]u8 = @ptrFromInt(@intFromPtr(regions.ptr));
+        const size = regions.len * @sizeOf(boot.MemoryRegion);
+        std.mem.copyBackwards(u8, old[4..][0..size], old[0..size]);
+        info.memmap_addr = @intFromPtr(old) + 4;
+""")],
+          FAILED, ["CHECK memory_map FAIL address <hex>4 is not 8-byte aligned"]),
     Break("firmware reports overlapping entries", [OVERLAP],
           PASSED, unnoticed="the loader gives the page the stricter kind, as it should"),
     Break("overlap resolved to the weaker kind",
@@ -214,24 +227,58 @@ BREAKS = [
     # Boot info
     Break("wrong magic", [(MAIN, "info.magic = boot.magic;", "info.magic = boot.magic + 1;")],
           FAILED, ["PANIC boot info at <hex>: magic is <hex>"]),
+    Break("BootInfo 4 bytes off",
+          [(MAIN, "            direct(&page.info),\n",
+            "            direct(moved.ptr),\n"),
+           (MAIN, "        cpu.enter_kernel(\n", """\
+        const moved = self.page[2052..][0..@sizeOf(boot.BootInfo)];
+        @memcpy(moved, std.mem.asBytes(&page.info));
+        cpu.enter_kernel(
+""")],
+          FAILED, ["CHECK boot_info FAIL address <hex>4 is not 8-byte aligned"]),
     Break("reserved field not 0",
           [(MAIN, "info.major = boot.major;",
             "info.major = boot.major;\n        info.reserved1 = 1;")],
           FAILED, ["CHECK boot_info FAIL reserved1 is 1"]),
     Break("pitch in pixels instead of bytes",
           [(MAIN, "info.fb_pitch = framebuffer.pitch;", "info.fb_pitch = framebuffer.pitch / 4;")],
-          FAILED, ["CHECK framebuffer FAIL pitch <n> is too small for width <n>"], drawn=False),
+          FAILED, ["CHECK framebuffer FAIL pitch <n> is too small for width <n>"], screen="none"),
     Break("framebuffer without its flag",
           [(MAIN, "            info.flags |= boot.flag_framebuffer;\n", "")],
           FAILED, ["CHECK direct_map FAIL <hex> is mapped, but should not be",
-                   "CHECK framebuffer FAIL fb_addr is <hex> without a framebuffer"]),
+                   "CHECK framebuffer FAIL fb_addr is <hex> without a framebuffer"],
+          screen="none"),
     Break("framebuffer address in usable memory",
           [(MAIN, "info.fb_addr = framebuffer.addr;", "info.fb_addr = 16 << 20;")],
           FAILED, ["CHECK direct_map FAIL <hex> is mapped, but should not be",
-                   "CHECK framebuffer FAIL overlaps Usable memory at <hex>"], drawn=False),
+                   "CHECK framebuffer FAIL overlaps Usable memory at <hex>"], screen="wrong"),
+    Break("framebuffer address inside the kernel",
+          [(MAIN, "info.fb_addr = framebuffer.addr;",
+            "info.fb_addr = kernel.physical().base;")],
+          FAILED, ["CHECK direct_map FAIL <hex> is mapped, but should not be",
+                   "CHECK framebuffer FAIL overlaps Kernel memory at <hex>"],
+          screen="none"),
+    Break("framebuffer beyond the end of the address space",
+          [(MAIN, "info.fb_addr = framebuffer.addr;", "info.fb_addr = 0xfffffffffffff000;"),
+           (MAIN, "info.fb_size = framebuffer.size;", "info.fb_size = 0x2000;")],
+          FAILED, ["CHECK direct_map FAIL <hex> is mapped, but should not be",
+                   "CHECK framebuffer FAIL fffffffffffff000+2000 is not physical memory"],
+          screen="none"),
     Break("RSDP address 16 bytes off",
           [(MAIN, "info.rsdp_addr = self.found.rsdp;", "info.rsdp_addr = self.found.rsdp + 16;")],
-          FAILED, ["CHECK acpi FAIL no signature at <hex>"]),
+          FAILED, ["CHECK acpi FAIL rsdp_addr is <hex>, but UEFI has the ACPI 2.0 table at "
+                   "<hex>"]),
+    Break("RSDP address is virtual",
+          [(MAIN, "info.rsdp_addr = self.found.rsdp;",
+            "info.rsdp_addr = paging.hhdm_offset + self.found.rsdp;")],
+          FAILED, ["CHECK acpi FAIL rsdp_addr is ffff<hex>, but UEFI has the ACPI 2.0 table at "
+                   "<hex>"]),
+    Break("ACPI 1.0 table although there is a newer one",
+          [(FIRMWARE, "{ ConfigurationTable.acpi_20_table_guid, "
+                      "ConfigurationTable.acpi_10_table_guid }",
+            "{ ConfigurationTable.acpi_10_table_guid, ConfigurationTable.acpi_20_table_guid }")],
+          FAILED, ["CHECK acpi FAIL rsdp_addr is <hex>, but UEFI has the ACPI 2.0 table at "
+                   "<hex>"]),
     Break("no RSDP", [(MAIN, "        info.rsdp_addr = self.found.rsdp;\n", "")],
           FAILED, ["CHECK acpi FAIL no RSDP"]),
 
@@ -242,6 +289,12 @@ BREAKS = [
     Break("return address not 0",
           [(ENTER, "    push rax\n    mov rdi, r8", "    push r10\n    mov rdi, r8")],
           FAILED, ["CHECK stack FAIL return address is <hex>"]),
+    # One page above them, so that what the loader pushes does not change a table.
+    Break("stack on top of the page tables",
+          [(MAIN, "direct(self.stack.ptr) + self.stack.len,",
+            "direct(self.tables.ptr) + (space.used + 1) * boot.page_size,")],
+          FAILED, ["CHECK ownership FAIL page table at <hex>+1000 overlaps the stack at "
+                   "<hex>+10008"]),
     Break("stack of 32 KiB",
           [(MAIN, "const stack_size = boot.min_stack_size + boot.page_size;",
             "const stack_size = 8 * boot.page_size;")],
@@ -341,12 +394,12 @@ def build(case, work, cache):
     return image
 
 
-def check_screen(machine, texts, failed, drawn):
+def check_screen(machine, width, texts, failed, compared):
     """The text must name the failed checks, and the picture must be exactly the text."""
-    names = ("failed    " + " ".join(failed))[:64].rstrip()
+    names = ("failed    " + " ".join(failed))[:min(64, (width - 48) // 16)].rstrip()
     if texts[6:] != ([(48, 344, 2, BODY_COLOUR, names)] if failed else []):
         raise Failure(f"wrong text on the screen: {texts}")
-    if drawn:
+    if compared:
         width, height, pixels = machine.capture()
         compare(width, height, pixels, bdf.render(
             width, height, bytes.fromhex(BACKGROUND),
@@ -384,8 +437,11 @@ def boot(case, image, out, accel):
             if last.startswith("SCREEN"):
                 if checks != CHECKS:
                     raise Failure(f"these checks ran: {' '.join(checks)}")
+                if (last == "SCREEN_NONE") != (case.screen == "none"):
+                    raise Failure(f"the probe says {line!r}")
                 if last == "SCREEN_READY":
-                    check_screen(machine, texts, failed, case.drawn)
+                    width = int(re.search(r" w=(\d+) ", line)[1])
+                    check_screen(machine, width, texts, failed, case.screen == "right")
                 return reports, machine.finish()
             machine.deadline = time.monotonic() + QUIET
 

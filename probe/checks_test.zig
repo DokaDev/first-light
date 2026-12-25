@@ -7,6 +7,7 @@ const checks = @import("checks.zig");
 const cpu = @import("cpu.zig");
 const Kind = boot.Kind;
 const testing = std.testing;
+const uefi = std.os.uefi;
 
 const memory_size = 4 * 1024 * 1024;
 const kernel_virt = boot.min_kernel_address;
@@ -20,7 +21,9 @@ const stack_top = 0x131000;
 const efi_map_at = 0x138000;
 const kernel_at = 0x140000;
 const rsdp_at = 0x160010;
+const old_rsdp_at = 0x160100;
 const system_table_at = 0x180000;
+const configuration_at = 0x180200;
 const framebuffer_at = 0x30000000;
 const switch_code_at = 0x148000;
 
@@ -102,6 +105,13 @@ const Machine = struct {
 
         self.at([3]u64, gdt_at).* = .{ 0, 0x00af9a000000ffff, 0x00cf92000000ffff };
         self.at([8]u8, system_table_at).* = "IBI SYST".*;
+        self.at([2]u64, system_table_at + 104).* = .{ 3, configuration_at };
+        self.configure(0, uefi.tables.ConfigurationTable.smbios_table_guid, 0xf0000);
+        self.configure(1, uefi.tables.ConfigurationTable.acpi_10_table_guid, old_rsdp_at);
+        self.configure(2, uefi.tables.ConfigurationTable.acpi_20_table_guid, rsdp_at);
+        const old_rsdp = self.at([20]u8, old_rsdp_at);
+        old_rsdp.* = "RSD PTR \x00FIRST \x00\x00\x00\x00\x00".*;
+        old_rsdp[8] = checksum(old_rsdp);
         const rsdp = self.at([36]u8, rsdp_at);
         rsdp.* = "RSD PTR \x00FIRST \x02".* ++ @as([20]u8, @splat(0));
         rsdp[20] = 36;
@@ -237,16 +247,37 @@ const Machine = struct {
         }
     }
 
+    fn configure(self: *Machine, index: usize, guid: uefi.Guid, address: u64) void {
+        const entry = self.at([24]u8, configuration_at + index * 24);
+        entry[0..16].* = std.mem.toBytes(guid);
+        std.mem.writeInt(u64, entry[16..24], address, .little);
+    }
+
+    /// Another place, and the firmware says the same.
+    fn moveRsdp(self: *Machine, address: u64) void {
+        self.bootInfo().rsdp_addr = address;
+        self.configure(2, uefi.tables.ConfigurationTable.acpi_20_table_guid, address);
+    }
+
+    fn hideConfiguration(self: *Machine) void {
+        self.at(u64, system_table_at + 112).* = 0x150000;
+    }
+
     fn fixRsdp(self: *Machine) void {
         const rsdp = self.at([36]u8, rsdp_at);
-        for ([_][2]usize{ .{ 8, 20 }, .{ 32, 36 } }) |part| {
-            rsdp[part[0]] = 0;
-            var sum: u8 = 0;
-            for (rsdp[0..part[1]]) |byte| sum +%= byte;
-            rsdp[part[0]] = 0 -% sum;
-        }
+        rsdp[8] = 0;
+        rsdp[8] = checksum(rsdp[0..20]);
+        rsdp[32] = 0;
+        rsdp[32] = checksum(rsdp);
     }
 };
+
+/// The byte that makes the sum 0.
+fn checksum(bytes: []const u8) u8 {
+    var sum: u8 = 0;
+    for (bytes) |byte| sum -%= byte;
+    return sum;
+}
 
 test "a correct machine passes every check" {
     var machine: Machine = undefined;
@@ -322,6 +353,11 @@ const breaks = [_]Break{
     .{ .check = "boot_info", .detail = "reserved1 is 1", .apply = struct {
         fn f(m: *Machine) void {
             m.bootInfo().reserved1 = 1;
+        }
+    }.f },
+    .{ .check = "boot_info", .detail = "4 is not 8-byte aligned", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rdi += 4;
         }
     }.f },
     .{ .check = "segments", .detail = "cs is 38", .apply = struct {
@@ -510,6 +546,28 @@ const breaks = [_]Break{
             m.entryAt(switch_code_at, 30).* |= 1 << 51;
         }
     }.f },
+    // Upper half: beside the kernel, right behind it, larger than it, below the direct map.
+    .{ .check = "page_tables", .detail = "ffffffff90000000 is mapped, but belongs to neither", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(0xffffffff90000000, 0x5000, write);
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "ffffffff80005000 is mapped, but belongs to neither", .apply = struct {
+        fn f(m: *Machine) void {
+            m.map(kernel_virt + 0x5000, 0x5000, no_execute);
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "ffffffff80000000 is mapped, but belongs to neither", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(kernel_virt, 21).* = 0x200000 | present | large;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "ffff880000000000 is mapped, but belongs to neither", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().hhdm_offset = 0xffff900000000000;
+            m.map(0xffff880000000000, 0x5000, write | no_execute);
+        }
+    }.f },
     // Reading one of these would be a fault, in the test, too.
     .{ .check = "page_tables", .detail = "pdpt entry for 40000000 leads to a table at 7ffffff000, outside the direct map", .apply = struct {
         fn f(m: *Machine) void {
@@ -531,6 +589,11 @@ const breaks = [_]Break{
     .{ .check = "memory_map", .detail = "no entries", .apply = struct {
         fn f(m: *Machine) void {
             m.handoff.regions.bytes = m.handoff.regions.bytes[0..0];
+        }
+    }.f },
+    .{ .check = "memory_map", .detail = "address 111004 is not 8-byte aligned", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().memmap_addr += 4;
         }
     }.f },
     .{ .check = "memory_map", .detail = "entry 9 is empty", .apply = struct {
@@ -629,6 +692,37 @@ const breaks = [_]Break{
             m.leaf(m.window() + framebuffer_at).* |= 1 << 51;
         }
     }.f },
+    // Two things in the same place.
+    .{ .check = "ownership", .detail = "page table at 100000+1000 overlaps the stack at ffff8+10008", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rsp = m.window() + tables_at + 0xfff8;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "stack at 108ff8+10008 overlaps the BootInfo at 110000+a8", .apply = struct {
+        fn f(m: *Machine) void {
+            m.state.rsp = m.window() + 0x118ff8;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "memory map at 1100a0+140 overlaps the BootInfo at 110000+a8", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().memmap_addr = info_at + 160;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "UEFI memory map at 110d38+2d0 overlaps the memory map at 111000+140", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().efi_memmap_addr = map_at - good_efi_map.len * efi_stride + 8;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "GDT at 1382c8+18 overlaps the UEFI memory map at 138000+2d0", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.gdt.base = m.window() + efi_map_at + good_efi_map.len * efi_stride - 8;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "page table at 102000+1000 overlaps the GDT at 102ff8+18", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.gdt.base = m.window() + tables_at + 0x2ff8;
+        }
+    }.f },
     .{ .check = "bss", .detail = "not zero at ffffffff80003ff8", .apply = struct {
         fn f(m: *Machine) void {
             m.state.dirty_bss = kernel_virt + 0x3ff8;
@@ -704,6 +798,22 @@ const breaks = [_]Break{
             m.map(m.window() + 0x30002000, 0x30002000, write | no_execute);
         }
     }.f },
+    .{ .check = "framebuffer", .detail = "fffffffffffff000+2000 is not physical memory", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_addr = 0xfffffffffffff000;
+            m.bootInfo().fb_size = 0x2000;
+        }
+    }.f },
+    .{ .check = "framebuffer", .detail = "fffffff000+1400 is not physical memory", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_addr = (1 << 40) - 0x1000;
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "fffffff000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().fb_addr = (1 << 40) - 0x1000;
+        }
+    }.f },
     .{ .check = "framebuffer", .detail = "pitch 252 is too small", .apply = struct {
         fn f(m: *Machine) void {
             m.bootInfo().fb_pitch = 252;
@@ -759,9 +869,61 @@ const breaks = [_]Break{
             m.bootInfo().rsdp_addr = 0;
         }
     }.f },
-    .{ .check = "acpi", .detail = "no signature", .apply = struct {
+    .{ .check = "acpi", .detail = "no signature at 160010", .apply = struct {
         fn f(m: *Machine) void {
-            m.bootInfo().rsdp_addr += 16;
+            m.at(u8, rsdp_at).* ^= 1;
+        }
+    }.f },
+    // A virtual address, the table that is too old, and one more wrong address.
+    .{ .check = "acpi", .detail = "but UEFI has the ACPI 2.0 table at 160010", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().rsdp_addr += m.window();
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "rsdp_addr is 160100, but UEFI has the ACPI 2.0 table at 160010", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().rsdp_addr = old_rsdp_at;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "rsdp_addr is 150000, but UEFI has the ACPI 2.0 table at 160010", .apply = struct {
+        fn f(m: *Machine) void {
+            m.bootInfo().rsdp_addr = 0x150000;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "but UEFI has the ACPI 1.0 table at 160100", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u64, system_table_at + 104).* = 2;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "UEFI has no ACPI table", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u64, system_table_at + 104).* = 1;
+        }
+    }.f },
+    // Nothing to compare with.
+    .{ .check = "acpi", .detail = " is not physical memory", .apply = struct {
+        fn f(m: *Machine) void {
+            m.hideConfiguration();
+            m.bootInfo().rsdp_addr += m.window();
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "10000000000 is not physical memory", .apply = struct {
+        fn f(m: *Machine) void {
+            m.at(u64, system_table_at + 104).* = std.math.maxInt(u64);
+            m.bootInfo().rsdp_addr = 1 << 40;
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "161000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.hideConfiguration();
+            m.bootInfo().rsdp_addr = 0x161000;
+            m.unmap(m.window() + 0x161000);
+        }
+    }.f },
+    .{ .check = "acpi", .detail = "no signature at 160800", .apply = struct {
+        fn f(m: *Machine) void {
+            m.hideConfiguration();
+            m.bootInfo().rsdp_addr = 0x160800;
         }
     }.f },
     .{ .check = "acpi", .detail = "checksum of the first 20 bytes is 1", .apply = struct {
@@ -992,19 +1154,46 @@ test "what the contract leaves open passes every check" {
         // Reserved memory, memory that is not listed, and the end of what is mapped.
         struct {
             fn rsdpInReservedMemory(m: *Machine) void {
-                m.bootInfo().rsdp_addr = 0x150000;
+                m.moveRsdp(0x150000);
             }
         }.rsdpInReservedMemory,
         struct {
             fn rsdpInUnlistedMemory(m: *Machine) void {
-                m.bootInfo().rsdp_addr = 0xe0000000;
+                m.moveRsdp(0xe0000000);
             }
         }.rsdpInUnlistedMemory,
         struct {
             fn rsdpHalfInReservedMemory(m: *Machine) void {
-                m.bootInfo().rsdp_addr = 0x150000 - 16;
+                m.moveRsdp(0x150000 - 16);
             }
         }.rsdpHalfInReservedMemory,
+        struct {
+            fn onlyAcpi1(m: *Machine) void {
+                m.at(u64, system_table_at + 104).* = 2;
+                m.bootInfo().rsdp_addr = old_rsdp_at;
+            }
+        }.onlyAcpi1,
+        // Then nobody can say where it should be.
+        struct {
+            fn configurationInReservedMemory(m: *Machine) void {
+                m.hideConfiguration();
+                m.bootInfo().rsdp_addr = 0xe0000000;
+            }
+        }.configurationInReservedMemory,
+        struct {
+            fn thingsSideBySide(m: *Machine) void {
+                m.handoff.gdt.base = m.window() + info_at + 168;
+                m.at([3]u64, info_at + 168).* = m.at([3]u64, gdt_at).*;
+                // The stack from the end of the memory map to the start of the other one.
+                m.state.rsp = m.window() + efi_map_at - 8;
+                m.bootInfo().memmap_addr = efi_map_at - boot.min_stack_size - 8 - good_map.len * map_stride;
+            }
+        }.thingsSideBySide,
+        struct {
+            fn oneTableForTwoPlaces(m: *Machine) void {
+                m.entryAt(0x40000000, 30).* = m.entryAt(switch_code_at, 30).*;
+            }
+        }.oneTableForTwoPlaces,
         // Overlapping entries that the list resolves to the strictest kind, a duplicate, and
         // an entry that ends beyond 64 bits.
         struct {
@@ -1072,5 +1261,63 @@ test "what the contract leaves open passes every check" {
             var detail: checks.Detail = .{};
             try check.run(&machine.handoff, &detail);
         }
+    }
+}
+
+/// Runs every check. What they say does not matter here, only that they come back.
+fn survive(machine: *Machine) void {
+    for (checks.all) |check| {
+        var detail: checks.Detail = .{};
+        check.run(&machine.handoff, &detail) catch {};
+    }
+}
+
+test "no value in BootInfo or in the maps makes a check panic" {
+    var machine: Machine = undefined;
+    try machine.init();
+    defer machine.deinit();
+    const extremes = [_]u64{
+        0,                1,          4,                     8,                     0xfff,                 0x1000,              0x7fffffff,
+        0x80000000,       0xffffffff, 0x100000000,           (1 << 40) - 0x1000,    1 << 40,               1 << 47,             1 << 52,
+        (1 << 63) - 1,    1 << 63,    0 -% machine.window(), 0 -% @as(u64, 0x2000), 0 -% @as(u64, 0x1000), 0 -% @as(u64, 0x18), 0 -% @as(u64, 8),
+        0 -% @as(u64, 1),
+    };
+    const good_info = machine.bootInfo().*;
+    const maps = machine.memory[map_at .. map_at + good_map.len * map_stride];
+    const raw = machine.memory[efi_map_at .. efi_map_at + good_efi_map.len * efi_stride];
+    const good_maps = try testing.allocator.dupe(u8, maps);
+    defer testing.allocator.free(good_maps);
+    const good_raw = try testing.allocator.dupe(u8, raw);
+    defer testing.allocator.free(good_raw);
+
+    // One field at a time, then up to four at once.
+    inline for (@typeInfo(boot.BootInfo).@"struct".field_names) |name| {
+        for (extremes) |value| {
+            @field(machine.bootInfo(), name) = @truncate(value);
+            survive(&machine);
+            machine.bootInfo().* = good_info;
+        }
+    }
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    for (0..500) |_| {
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+            const value = extremes[random.uintLessThan(usize, extremes.len)];
+            const bytes = std.mem.toBytes(value);
+            switch (random.uintLessThan(u8, 3)) {
+                0 => {
+                    // hhdm_offset stays: the test can only read where its memory really is.
+                    const at = 8 * random.uintLessThan(usize, @sizeOf(boot.BootInfo) / 8);
+                    if (at != @offsetOf(boot.BootInfo, "hhdm_offset"))
+                        std.mem.asBytes(machine.bootInfo())[at..][0..8].* = bytes;
+                },
+                1 => maps[8 * random.uintLessThan(usize, maps.len / 8) ..][0..8].* = bytes,
+                else => raw[8 * random.uintLessThan(usize, raw.len / 8) ..][0..8].* = bytes,
+            }
+        }
+        survive(&machine);
+        machine.bootInfo().* = good_info;
+        @memcpy(maps, good_maps);
+        @memcpy(raw, good_raw);
     }
 }

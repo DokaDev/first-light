@@ -26,9 +26,10 @@ pub const Screen = struct {
     blue_mask: u32,
 
     /// `address` is where the framebuffer of `info` is mapped. Null if there is none that
-    /// this code can draw on.
+    /// this code can draw on: another pixel size, or lines that overlap.
     pub fn init(info: *const boot.BootInfo, address: u64) ?Screen {
         if (info.flags & boot.flag_framebuffer == 0 or info.fb_bpp != 32) return null;
+        if (@as(u64, info.fb_width) * 4 > info.fb_pitch) return null;
         return .{
             .memory = @ptrFromInt(address),
             .size = info.fb_size,
@@ -44,6 +45,7 @@ pub const Screen = struct {
     pub fn fill(self: *const Screen, colour: Colour) void {
         const value = self.pixelValue(colour);
         for (0..self.height) |y| {
+            if (y * self.pitch >= self.size) break; // whatever the height says
             for (0..self.width) |x| self.put(x, y, value);
         }
     }
@@ -193,6 +195,22 @@ test "other pixel sizes are not drawn on" {
     info.fb_bpp = 16;
     try testing.expectEqual(null, Screen.init(&info, 0x1000));
     try testing.expectEqual(null, Screen.init(&std.mem.zeroes(boot.BootInfo), 0));
+}
+
+test "sizes that make no sense end the drawing early" {
+    var info = testInfo(0xff0000, 0x00ff00, 0x0000ff);
+    var memory: [test_size + 4]u8 align(4) = @splat(guard);
+    info.fb_height = std.math.maxInt(u32);
+    Screen.init(&info, @intFromPtr(&memory)).?.fill(0x123456);
+    try testing.expect(std.mem.allEqual(u8, memory[test_size..], guard));
+
+    info.fb_width = info.fb_pitch / 4 + 1;
+    try testing.expectEqual(null, Screen.init(&info, @intFromPtr(&memory)));
+    info.fb_width = std.math.maxInt(u32);
+    try testing.expectEqual(null, Screen.init(&info, @intFromPtr(&memory)));
+    info.fb_width = 1;
+    info.fb_pitch = 0;
+    try testing.expectEqual(null, Screen.init(&info, @intFromPtr(&memory)));
 }
 
 test "colours scale to the width of the mask" {
