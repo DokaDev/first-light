@@ -2,7 +2,7 @@
 
 x86_64 UEFI bootloader, and a small kernel that checks what it was handed. Research notes.
 
-State: in progress. No results yet.
+State: in progress. Boots in QEMU with KVM and with TCG and draws the first screen; CI repeats this with TCG on every push. Not tried on a real PC. Results are not written up yet.
 
 ## Questions
 
