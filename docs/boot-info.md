@@ -60,7 +60,7 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 |---:|---|---|
 | 0 | Reserved | Do not use. Unknown values are treated as this kind too |
 | 1 | Usable | Use immediately |
-| 2 | BootloaderReclaimable | Use after switching to its own stack, GDT and page tables and reading all of BootInfo |
+| 2 | BootloaderReclaimable | Use after switching to its own stack, GDT and page tables and reading all of BootInfo and both memory maps |
 | 3 | Kernel | The kernel itself is here |
 | 4 | AcpiReclaimable | Use after reading all ACPI tables |
 | 5 | AcpiNvs | Preserve |
@@ -69,7 +69,7 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 
 - Entries are sorted by `base` and do not overlap. No entry has length 0. All entries are 4 KiB aligned.
 - Adjacent entries of the same kind may be merged. Addresses missing from the map count as Reserved.
-- UEFI ConventionalMemory and BootServicesCode/Data are Usable. The loader stops using the firmware's stack, GDT and page tables before it enters the kernel.
+- UEFI ConventionalMemory and BootServicesCode/Data are Usable. The loader stops using the firmware's stack, GDT and page tables before it enters the kernel. A kernel that wants to call SetVirtualAddressMap should leave BootServicesCode/Data (types 3 and 4 in the raw map) alone until then; some firmware still uses them.
 - In LoaderCode/Data, only the part that holds the kernel is Kernel; the rest is BootloaderReclaimable.
 - BootInfo, the memory map, the raw UEFI map, the initial stack, the page tables and the GDT are placed in BootloaderReclaimable.
 - PersistentMemory, memory that has not been accepted (UnacceptedMemory), MMIO and unknown UEFI types are Reserved.
@@ -82,7 +82,9 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 - The link address is `0xffffffff80000000` or higher and fixed, without relocations. Some compilers make a static PIE by default for a target without an operating system; they need the static relocation model and a linker script.
 - The virtual addresses of `PT_LOAD` are 4 KiB aligned, and different segments do not share a page.
 - The whole kernel is placed in contiguous physical memory. Virtual address `v` is at physical address `v - kernel_virt_base + kernel_phys_base`.
-- Segment permissions (read, write, execute) are applied to the pages as they are. A segment that asks for both write and execute is rejected.
+- Segment permissions (read, write, execute) are applied to the pages as they are. A segment that asks for both write and execute is rejected, and so is one without read.
+- File offset and virtual address of a `PT_LOAD` are equal modulo `p_align`.
+- Limits: 16 `PT_LOAD` segments, 256 MiB for the file, 256 MiB for the loaded image. The last page of the address space is not used. Section headers are not needed, but if the header names them they must lie inside the file.
 
 ## 5. State at kernel entry
 
@@ -94,6 +96,7 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 | Interrupts | Off (`IF` = 0). The IDT is unspecified |
 | `DF` | 0 |
 | GDT | Built by the loader. `CS` = 0x08 (64-bit code), `SS`/`DS`/`ES` = 0x10 (data) |
+| CR4 | `PAE` is 1, `MCE` as the firmware left it, all other bits 0. Other bits of CR0 than those named here are unspecified |
 | Paging | 4 levels. The kernel, the direct map and the framebuffer are mapped. `CR0.WP` and `EFER.NXE` are on |
 | Direct map | Usable, BootloaderReclaimable, Kernel, AcpiReclaimable, AcpiNvs and EfiRuntime regions and the framebuffer are at `hhdm_offset + physical address`. Read/write, no execute |
 | Access | Every mapping is supervisor-only (the U/S bit is 0) |

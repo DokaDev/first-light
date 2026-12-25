@@ -2,7 +2,7 @@
 
 x86_64 UEFI bootloader, and a small kernel that checks what it was handed. Research notes.
 
-State: in progress. Loader and probe are not pushed yet.
+State: in progress. No results yet.
 
 ## Questions
 

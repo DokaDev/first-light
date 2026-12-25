@@ -45,4 +45,6 @@ One of the reasons why QEMU is always shut down when a test ends or fails.
 - The expected screen is drawn again from the font source by code separate from the probe, and all pixels are compared.
 - Only exit status 33 is success. A silent shutdown or a timeout is a failure.
 - The test tools are tested too, with wrong screens and wrong lines (`tests/test_harness.py`).
-- Deliberately broken kernel files are booted to check that the loader gives a reason and refuses them (`tests/reject_test.py`).
+- 25 broken kernel files are booted. The loader must give exactly the expected reason and return to the firmware (`tests/reject_test.py`).
+- The loader and the probe themselves are broken in one place at a time, and the result is compared with a pinned expectation (`tests/break_test.py`). Breaks that cannot be seen in this environment are pinned as not detected.
+- One machine starts with RAM filled with `0xAA`. QEMU hands out zeroed RAM, which hides a missing `.bss` clear.
