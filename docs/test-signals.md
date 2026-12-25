@@ -23,7 +23,7 @@ The firmware writes to the same port, so the test looks only at the part that st
 
 ## Checks
 
-The probe checks the promises of [boot-info.md](boot-info.md) in the state it was handed, before changing anything.
+The probe checks the promises of [boot-info.md](boot-info.md) in the state it was handed, before changing anything. It is stricter than a kernel has to be: it expects a loader of exactly this version, and an RSDP.
 
 | Name | What is checked |
 |---|---|
@@ -53,7 +53,7 @@ Through `isa-debug-exit` (port 0xF4, 32-bit write). The exit status of QEMU is `
 | All checks passed, `Q` received | 0x10 | 33 |
 | A check failed (after receiving `Q`) or panic (immediately) | 0x11 | 35 |
 
-Any other exit status (including 0) and a timeout are failures. On a real PC without the device the write is ignored, and the probe halts with interrupts off.
+Any other exit status (including 0) and a timeout are failures. Port and `Q` belong to the test in QEMU. A real PC normally ignores the write; the probe then halts with interrupts off. Without a serial port the screen is still drawn.
 
 ## Screen
 

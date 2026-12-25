@@ -18,7 +18,7 @@ Results of our own tests: [README](../README.md).
 ## 1. The firmware finds our file
 
 The firmware looks for the EFI system partition (ESP) in the GPT of the disk and reads the FAT file system in it.
-If no boot entry is registered, it runs a file with a fixed name. On x86_64 that is `\EFI\BOOT\BOOTx64.EFI`. **[docs]** ([UEFI 2.11, 3.5.1.1](https://uefi.org/specs/UEFI/2.11/03_Boot_Manager.html))
+Without a boot entry that works, it falls back to a file with a fixed name, as on removable disks. On x86_64 that is `\EFI\BOOT\BOOTx64.EFI`. **[docs]** ([UEFI 2.11, 3.5.1.1](https://uefi.org/specs/UEFI/2.11/03_Boot_Manager.html))
 
 The file is PE32+, the format of Windows executables. The loader therefore also uses the Windows calling convention (Microsoft x64); see section 5.
 

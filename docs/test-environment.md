@@ -29,7 +29,7 @@ QEMU's `fat:` feature (presents a folder as a disk) is not used, because its doc
 
 ## Why two accelerators
 
-- **KVM** runs on the real CPU. Fast, and the behaviour is the real one.
+- **KVM** runs on the real CPU. Fast, and the CPU behaves like the real one. Firmware and devices are still virtual.
 - **TCG** emulates the CPU in software. Slow, but it works where KVM is missing, and as a different implementation it exposes code that works on only one of the two by accident.
 
 Both must pass before merging.

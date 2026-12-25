@@ -10,6 +10,7 @@ Reasons for the design: [boot-protocols.md](boot-protocols.md).
 - The loader fills `reserved` fields with 0 and the kernel ignores them.
 - If `magic` or `major` differs, the kernel stops booting. When `minor` goes up, fields are only added at the end.
 - The kernel does not read fields beyond `total_size`. If `total_size` is less than 168, it stops booting.
+- The kernel ignores `flags` bits it does not know.
 
 ## 2. BootInfo (168 bytes, 8-byte aligned)
 
@@ -62,28 +63,32 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 | 1 | Usable | Use immediately |
 | 2 | BootloaderReclaimable | Use after switching to its own stack, GDT and page tables and reading all of BootInfo and both memory maps |
 | 3 | Kernel | The kernel itself is here |
-| 4 | AcpiReclaimable | Use after reading all ACPI tables |
+| 4 | AcpiReclaimable | Use after ACPI is enabled and nothing in the tables is needed any more |
 | 5 | AcpiNvs | Preserve |
 | 6 | EfiRuntime | Preserve |
 | 7 | Unusable | Do not use |
 
 - Entries are sorted by `base` and do not overlap. No entry has length 0. All entries are 4 KiB aligned.
 - Adjacent entries of the same kind may be merged. Addresses missing from the map count as Reserved.
-- UEFI ConventionalMemory and BootServicesCode/Data are Usable. The loader stops using the firmware's stack, GDT and page tables before it enters the kernel. A kernel that wants to call SetVirtualAddressMap should leave BootServicesCode/Data (types 3 and 4 in the raw map) alone until then; some firmware still uses them.
+- UEFI ConventionalMemory and BootServicesCode/Data are Usable. The loader stops using the firmware's stack, GDT and page tables before it enters the kernel. Tables reached through `efi_system_table` (SMBIOS, for example) may lie in BootServicesData, so in Usable: copy them before allocating memory.
 - In LoaderCode/Data, only the part that holds the kernel is Kernel; the rest is BootloaderReclaimable.
 - BootInfo, the memory map, the raw UEFI map, the initial stack, the page tables and the GDT are placed in BootloaderReclaimable.
 - PersistentMemory, memory that has not been accepted (UnacceptedMemory), MMIO and unknown UEFI types are Reserved.
 - Physical address 0 may be inside Usable. It is safer for the kernel not to allocate this page.
+- Starting other CPUs needs a page below 1 MiB. Nothing is set aside for it: the kernel takes one from Usable before its allocator does, if there is one.
 
 ## 4. Kernel file
 
 - `\boot\kernel.elf` on the same ESP as the loader.
-- ELF64, little-endian, x86_64, `ET_EXEC`. Only `PT_LOAD` is loaded; where the memory size is larger than the file size, the rest is filled with 0.
+- ELF64, little-endian, x86_64, `ET_EXEC`, static. `p_paddr` and all segments other than `PT_LOAD` (dynamic linking, TLS) are ignored. Only `PT_LOAD` is loaded; where the memory size is larger than the file size, the rest is filled with 0.
 - The link address is `0xffffffff80000000` or higher and fixed, without relocations. Some compilers make a static PIE by default for a target without an operating system; they need the static relocation model and a linker script.
 - The virtual addresses of `PT_LOAD` are 4 KiB aligned, and different segments do not share a page.
 - The whole kernel is placed in contiguous physical memory. Virtual address `v` is at physical address `v - kernel_virt_base + kernel_phys_base`.
 - Segment permissions (read, write, execute) are applied to the pages as they are. A segment that asks for both write and execute is rejected, and so is one without read.
-- File offset and virtual address of a `PT_LOAD` are equal modulo `p_align`.
+- The entry point is inside an executable `PT_LOAD`.
+- `kernel_virt_base` is the lowest and `kernel_virt_base + kernel_size` the highest address of all `PT_LOAD`, rounded to pages. Gaps between segments are part of `kernel_size`, but not mapped.
+- File offset and virtual address of a `PT_LOAD` are equal modulo `p_align`. A `p_align` of 0 or 1 asks for nothing.
+- Built without SSE, x87 and red zone (`-mno-sse -mno-red-zone` or the same in other compilers) until the kernel has set up FPU state and interrupt stacks itself.
 - Limits: 16 `PT_LOAD` segments, 256 MiB for the file, 256 MiB for the loaded image. The last page of the address space is not used. Section headers are not needed, but if the header names them they must lie inside the file.
 
 ## 5. State at kernel entry
@@ -93,27 +98,29 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 | Entry | ELF entry point, System V calling convention, does not return |
 | `RDI` | Virtual address of BootInfo (with `hhdm_offset` added) |
 | Stack | At least 64 KiB below `RSP`, virtual address inside the direct map. `RSP` modulo 16 is 8, and the value at that location is 0 |
-| Interrupts | Off (`IF` = 0). The IDT is unspecified |
+| Interrupts | Off (`IF` = 0). There is no usable IDT: until the kernel loads its own, any exception or NMI resets the machine |
 | `DF` | 0 |
 | GDT | Built by the loader. `CS` = 0x08 (64-bit code), `SS`/`DS`/`ES` = 0x10 (data) |
 | CR4 | `PAE` is 1, `MCE` as the firmware left it, all other bits 0. Other bits of CR0 than those named here are unspecified |
+| Not supported | CPUs without NX, firmware running with 5-level paging, memory to be mapped above 127.5 TiB. The loader refuses them before ExitBootServices |
 | Paging | 4 levels. The kernel, the direct map and the framebuffer are mapped. `CR0.WP` and `EFER.NXE` are on |
 | Direct map | Usable, BootloaderReclaimable, Kernel, AcpiReclaimable, AcpiNvs and EfiRuntime regions and the framebuffer are at `hhdm_offset + physical address`. Read/write, no execute |
 | Access | Every mapping is supervisor-only (the U/S bit is 0) |
-| Caching | The PWT, PCD and PAT bits of every mapping are 0. Changing the framebuffer to write-combining is left to the kernel, later |
+| Caching | The PWT, PCD and PAT bits of every mapping are 0, which selects PAT entry 0. The loader does not touch the PAT and the MTRRs; it relies on entry 0 being write-back (the reset value) and on the MTRRs making the framebuffer uncached. A kernel that maps the framebuffer as write-combining also has to change or remove its alias in the direct map |
 | Identity mapping of low addresses | May still be present, but the kernel does not rely on it |
 | SSE/x87 | The kernel does not rely on it |
 | Other CPUs | Not started. The kernel finds them through the ACPI MADT and wakes them |
 | UEFI | ExitBootServices is done. SetVirtualAddressMap is not called |
 
 Physical addresses outside the direct map (MMIO such as the LAPIC) are mapped by the kernel itself. The RSDP may also be in a Reserved region, so the kernel checks the kind of that address before reading it.
+The direct map contains the kernel too, read/write: read-only kernel pages are writable through that alias.
 
 ## 6. Order the loader must follow
 
-1. Read and load the kernel, find the framebuffer and the RSDP, prepare the new page tables.
+1. Read and load the kernel, find the framebuffer and the RSDP, allocate everything the later steps need, page tables with room to spare included.
 2. Call `GetMemoryMap` with a buffer that has room to spare. Step through the entries by `DescriptorSize`, not by `sizeof`.
 3. Call `ExitBootServices`. If the key does not match, start again from `GetMemoryMap`. After the first call, call nothing but the memory allocation services. Do not print to the screen either.
-4. Convert the final map to the MemoryRegion array, turn interrupts off, switch page tables and stack, and enter the kernel.
+4. Convert the final map to the MemoryRegion array, build the page tables from it, turn interrupts off, switch page tables and stack, and enter the kernel.
 
 On a failure before the first call to ExitBootServices, the loader writes the reason to the console and returns to the firmware with an error status. On a failure after the first call, the loader halts.
 
@@ -125,4 +132,4 @@ On a failure before the first call to ExitBootServices, the loader writes the re
 
 ## 8. Not covered by v0.1
 
-5-level paging, a kernel command line, an initial ramdisk. To be added with a higher `minor` when needed.
+5-level paging, a kernel command line, an initial ramdisk, calling UEFI runtime services (EfiRuntime regions are mapped no-execute and only in the direct map; MMIO ones are not mapped). To be added with a higher `minor` when needed.

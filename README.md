@@ -24,7 +24,7 @@ Out of scope: existing bootloaders as a base, legacy BIOS, Secure Boot, anything
 Main findings from reading:
 
 - `ExitBootServices` fails if the memory map changed. After the first attempt only memory services may be called, so not even a message can be printed.
-- UEFI passes the first argument in `RCX`, an ELF kernel expects it in `RDI`.
+- UEFI passes the first argument in `RCX`, System V code (the kernel) expects it in `RDI`.
 - Found no statement in the UEFI specification that the framebuffer stays usable after `ExitBootServices`. Tested with a screen capture.
 
 ## Layout
