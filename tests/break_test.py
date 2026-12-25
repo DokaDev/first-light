@@ -64,6 +64,8 @@ EXIT_CALL = "services.exitBootServices(uefi.handle, map.info.key)"
 STALE_KEY = "@fromBackingInt(@backingInt(map.info.key) + 1)"
 OUT_OF_BOUNDS = "_ = handoff.raw_map[handoff.raw_map.len + kernel.image.segment_count];"
 FIRST_CHECK = "    var failures: usize = 0;\n"
+# In `map`, only the identity mapping of the switch code has virt == phys.
+LARGE_ENTRY, SMALL_ENTRY = "entry.* = p | flags | large_page;", "            page.* = p | flags;"
 USER_PAGE = (PAGING, "const flags = present |", "const flags = present | 1 << 2 |")
 USER_TABLE = (PAGING, "self.newTable() | present", "self.newTable() | 1 << 2 | present")
 
@@ -96,14 +98,40 @@ BREAKS = [
           [(PAGING, ".execute = false }, .large_pages", ".execute = true }, .large_pages")],
           FAILED, ["CHECK direct_map FAIL <hex> is executable"]),
     Break("everything open to user mode", [USER_PAGE, USER_TABLE],
-          FAILED, ["CHECK kernel_pages FAIL <hex> is open to user mode",
-                   "CHECK direct_map FAIL <hex> is open to user mode"]),
+          FAILED, ["CHECK page_tables FAIL <hex> is open to user mode"]),
+    Break("identity mapping open to user mode",
+          [(PAGING, "const flags = present |",
+            "const flags = present | (if (virt == phys) @as(u64, 1 << 2) else 0) |"), USER_TABLE],
+          FAILED, ["CHECK page_tables FAIL <hex> is open to user mode"]),
     Break("user bit in the last level only", [USER_PAGE],
           PASSED, unnoticed="it takes the bit on every level, so no page is open"),
     Break("direct map not cached",
-          [(PAGING, "entry.* = p | flags | large_page;",
-            "entry.* = p | flags | large_page | 1 << 4;")],
-          FAILED, ["CHECK direct_map FAIL <hex> has cache bits set"]),
+          [(PAGING, LARGE_ENTRY, "entry.* = p | flags | large_page | 1 << 4;")],
+          FAILED, ["CHECK page_tables FAIL pd entry for <hex> has cache bits 10"]),
+    Break("identity mapping not cached",
+          [(PAGING, "const flags = present |",
+            "const flags = present | (if (virt == phys) @as(u64, 1 << 4) else 0) |")],
+          FAILED, ["CHECK page_tables FAIL pt entry for <hex> has cache bits 10"]),
+    # Nothing uses these two addresses before the checks, or the CPU would fault first.
+    Break("reserved bit in the 2 MiB entry for 64 MiB",
+          [(PAGING, LARGE_ENTRY,
+            LARGE_ENTRY + "\n                if (p == 64 << 20) entry.* |= 1 << 13;")],
+          FAILED, ["CHECK page_tables FAIL pd entry for ffff800004000000 has reserved bits 2000",
+                   "CHECK direct_map FAIL 4000000 is not mapped"]),
+    Break("address bit 51 in the 4 KiB entry for page 1",
+          [(PAGING, SMALL_ENTRY,
+            SMALL_ENTRY + "\n                if (p == 4096) page.* |= 1 << 51;")],
+          FAILED, ["CHECK page_tables FAIL pt entry for ffff800000001000 has reserved bits "
+                   "8000000000000",
+                   "CHECK direct_map FAIL 1000 is not mapped"]),
+    Break("direct map leads to a table where there is no memory",
+          [(PAGING, "            try self.mapDirectRange(pages.base, pages.length);\n        }\n",
+            "            try self.mapDirectRange(pages.base, pages.length);\n        }\n"
+            "        const directory = try self.child(&self.pool[0], 256);\n"
+            "        directory[1] = 1 << 39 | present | writable;\n")],
+          FAILED, ["CHECK page_tables FAIL pdpt entry for ffff800040000000 leads to a table at "
+                   "8000000000, outside the direct map",
+                   "CHECK ownership FAIL page table at 8000000000 is not BootloaderReclaimable"]),
     Break("reserved memory in the direct map",
           [(PAGING, "        Kind.usable,\n        Kind.bootloader_reclaimable,",
             "        Kind.reserved,\n        Kind.usable,\n        Kind.bootloader_reclaimable,")],
@@ -174,8 +202,12 @@ BREAKS = [
           [(MAIN, "memory_map.convert(map.raw, map.descriptor_size,",
             "memory_map.convert(map.raw, @sizeOf(uefi.tables.MemoryDescriptor),")],
           REFUSED, ["LOADER_ERROR preparing the handoff: MemoryMapNotWholeDescriptors"]),
+    # Five entries of 48 bytes are as long as six of 40. Without the last one they are not.
     Break("sizeof handed over instead of DescriptorSize",
-          [(MAIN, "@intCast(map.descriptor_size)", "@sizeOf(uefi.tables.MemoryDescriptor)")],
+          [(MAIN, "@intCast(map.descriptor_size)", "@sizeOf(uefi.tables.MemoryDescriptor)"),
+           (MAIN, "info.efi_memmap_size = map.raw.len;",
+            "info.efi_memmap_size = map.raw.len;\n        "
+            "if (map.raw.len % 40 == 0) info.efi_memmap_size -= map.descriptor_size;")],
           FAILED, ["CHECK efi_tables FAIL map size <n> is not a multiple of 40",
                    "CHECK memory_kinds FAIL UEFI map of <n> bytes cannot have entries of 40"]),
 

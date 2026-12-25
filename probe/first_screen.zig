@@ -76,7 +76,7 @@ test "the example of docs/test-signals.md" {
         .usable_bytes = (231 << 20) - 1,
         .regions = 19,
         .kernel = 0xffffffff80000000,
-        .checks = 14,
+        .checks = 15,
         .failed = &.{},
     }, &storage);
     const expected = [_][]const u8{
@@ -85,7 +85,7 @@ test "the example of docs/test-signals.md" {
         "memory    230 MiB usable",
         "map       19 regions",
         "kernel    ffffffff80000000",
-        "checks    14 of 14 passed",
+        "checks    15 of 15 passed",
     };
     try std.testing.expectEqual(expected.len, texts.len);
     for (expected, texts, 0..) |string, text, i| {
@@ -131,7 +131,7 @@ test "the names of the failed checks" {
             .usable_bytes = 0,
             .regions = 0,
             .kernel = 0,
-            .checks = 14,
+            .checks = 15,
             .failed = names[0..case.failed],
         }, &storage);
         try std.testing.expectEqual(1 + body_lines, texts.len);

@@ -108,6 +108,7 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 | Paging | 4 levels. The kernel, the direct map and the framebuffer are mapped. `CR0.WP` and `EFER.NXE` are on |
 | Direct map | Usable, BootloaderReclaimable, Kernel, AcpiReclaimable, AcpiNvs and EfiRuntime regions and the framebuffer are at `hhdm_offset + physical address`. Read/write, no execute |
 | Upper half | From `ffff800000000000` upwards only the direct map and the kernel image are mapped |
+| Reserved bits | 0 in every page table entry. This includes bit 8 of a PML4 entry, which AMD reserves and Intel ignores |
 | Access | Every mapping is supervisor-only (the U/S bit is 0) |
 | Caching | The PWT, PCD and PAT bits of every mapping are 0, which selects PAT entry 0. The loader does not touch the PAT and the MTRRs; it relies on entry 0 being write-back (the reset value) and on the MTRRs making the framebuffer uncached. A kernel that maps the framebuffer as write-combining also has to change or remove its alias in the direct map |
 | Identity mapping of low addresses | May still be present, but the kernel does not rely on it |

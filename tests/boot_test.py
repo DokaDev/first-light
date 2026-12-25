@@ -19,8 +19,9 @@ import sys
 import bdf
 from machine import ACCEL, ROOT, Failure, Machine
 
-CHECKS = ["boot_info", "segments", "flags", "stack", "control", "memory_map", "ownership", "bss",
-          "kernel_pages", "direct_map", "framebuffer", "acpi", "efi_tables", "memory_kinds"]
+CHECKS = ["boot_info", "segments", "flags", "stack", "control", "page_tables", "memory_map",
+          "ownership", "bss", "kernel_pages", "direct_map", "framebuffer", "acpi", "efi_tables",
+          "memory_kinds"]
 BACKGROUND, TITLE_COLOUR, BODY_COLOUR = "102040", "FFFFFF", "C8D4E8"
 EXIT_SUCCESS = 33
 

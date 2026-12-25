@@ -32,17 +32,20 @@ The probe checks the promises of [boot-info.md](boot-info.md) in the state it wa
 | `flags` | `IF` and `DF` in `RFLAGS` are 0 |
 | `stack` | At entry `RSP` modulo 16 is 8, the value at that location is 0, and the 64 KiB below are inside BootloaderReclaimable |
 | `control` | `CR0.WP`, `CR0.PG`, `CR4.PAE`, `EFER.LME`, `EFER.NXE` are 1; no bit of `CR4` other than `PAE` and `MCE` is 1 |
+| `page_tables` | Every present entry of all four levels, low addresses included: no reserved bit, no PWT, PCD or PAT bit (`CR3` included), no page open to user mode, no table outside the direct map |
 | `memory_map` | Sorted, no overlaps, 4 KiB aligned, no length 0, known `kind`, `reserved` is 0 |
 | `ownership` | The kernel is inside Kernel; the Kernel regions add up to `kernel_size`; BootInfo, the memory map, the raw UEFI map, the GDT and all page tables are inside BootloaderReclaimable |
 | `bss` | The part that was not in the file is filled with 0 |
-| `kernel_pages` | Every page of the kernel has exactly the permissions of its segment, is supervisor-only and has the right physical address |
-| `direct_map` | All regions of the promised kinds and the framebuffer are mapped at `hhdm_offset + physical address`, read/write, no execute, supervisor-only. Other regions are not in the direct map |
+| `kernel_pages` | Every page of the kernel has exactly the permissions of its segment and the right physical address |
+| `direct_map` | All regions of the promised kinds and the framebuffer are mapped at `hhdm_offset + physical address`, read/write, no execute. Other regions are not in the direct map |
 | `framebuffer` | Size, `pitch`, `bpp` and masks are consistent with each other. It does not overlap Usable, BootloaderReclaimable or Kernel. Without a framebuffer all `fb_` fields are 0 |
 | `acpi` | Signature and checksum of the RSDP, if the direct map covers it. Fails if `rsdp_addr` is 0 |
 | `efi_tables` | Signature of the system table; the size of the raw memory map is a multiple of the entry distance, and the entry version is 1 |
 | `memory_kinds` | Every page of the raw memory map is classified by the rules of [boot-info.md](boot-info.md) section 3. No memory missing from the raw map is reported as available |
 
 If any check fails, the probe still puts out all remaining lines and the screen, and then ends with failure.
+
+A page table entry with a reserved bit counts as not mapped, so the check of the range it belongs to fails as well. The probe reads the page tables through the direct map. If the tables of the direct map itself are broken, it ends with `PANIC` and not with a failed check.
 
 ## Exit
 
@@ -72,7 +75,7 @@ screen    1280x800, 32 bpp
 memory    230 MiB usable
 map       19 regions
 kernel    ffffffff80000000
-checks    14 of 14 passed
+checks    15 of 15 passed
 ```
 
 If a check failed, a sixth line `failed` lists the names of the failed checks, separated by spaces. It is cut at 64 characters or at the edge of the screen, whichever comes first.

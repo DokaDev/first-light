@@ -79,6 +79,7 @@ pub const all = [_]Check{
     .{ .name = "flags", .run = flags },
     .{ .name = "stack", .run = stack },
     .{ .name = "control", .run = control },
+    .{ .name = "page_tables", .run = pageTables },
     .{ .name = "memory_map", .run = memoryMap },
     .{ .name = "ownership", .run = ownership },
     .{ .name = "bss", .run = bss },
@@ -160,6 +161,26 @@ fn control(handoff: *const Handoff, detail: *Detail) Failed!void {
         return detail.fail("CR4 is {x}, but only PAE and MCE may be set", .{state.cr4});
 }
 
+/// The rules for every mapping, those at low addresses included.
+fn pageTables(handoff: *const Handoff, detail: *Detail) Failed!void {
+    const walker = handoff.walker;
+    if (walker.topCache() != 0) return detail.fail("CR3 has cache bits {x}", .{walker.topCache()});
+    var entries = walker.entries();
+    while (entries.next()) |entry| {
+        const name = @tagName(entry.level);
+        if (entry.reserved != 0)
+            return detail.fail("{s} entry for {x} has reserved bits {x}", .{ name, entry.virt, entry.reserved });
+        if (entry.cache != 0)
+            return detail.fail("{s} entry for {x} has cache bits {x}", .{ name, entry.virt, entry.cache });
+        if (entry.table) |table| {
+            if (!walker.canRead(table)) return detail.fail(
+                "{s} entry for {x} leads to a table at {x}, outside the direct map",
+                .{ name, entry.virt, table },
+            );
+        } else if (entry.user) return detail.fail("{x} is open to user mode", .{entry.virt});
+    }
+}
+
 fn memoryMap(handoff: *const Handoff, detail: *Detail) Failed!void {
     const regions = handoff.regions;
     if (regions.count() == 0) return detail.fail("no entries", .{});
@@ -200,20 +221,17 @@ fn ownership(handoff: *const Handoff, detail: *Detail) Failed!void {
             return detail.fail("{s} at {x}+{x} is not BootloaderReclaimable", .{ name, base, length });
     }
 
-    var search: TableSearch = .{ .regions = regions };
-    handoff.walker.visitTables(&search, TableSearch.visit) catch
-        return detail.fail("page table at {x} is not BootloaderReclaimable", .{search.table});
+    try ownedTable(regions, handoff.walker.top(), detail);
+    var entries = handoff.walker.entries();
+    while (entries.next()) |entry| {
+        if (entry.table) |table| try ownedTable(regions, table, detail);
+    }
 }
 
-const TableSearch = struct {
-    regions: Regions,
-    table: u64 = 0,
-
-    fn visit(self: *TableSearch, table: u64) !void {
-        self.table = table;
-        if (!self.regions.covers(table, page_size, &.{Kind.bootloader_reclaimable})) return error.Found;
-    }
-};
+fn ownedTable(regions: Regions, table: u64, detail: *Detail) Failed!void {
+    if (!regions.covers(table, page_size, &.{Kind.bootloader_reclaimable}))
+        return detail.fail("page table at {x} is not BootloaderReclaimable", .{table});
+}
 
 fn bss(handoff: *const Handoff, detail: *Detail) Failed!void {
     const dirty = handoff.state.dirty_bss;
@@ -243,8 +261,6 @@ fn kernelPages(handoff: *const Handoff, detail: *Detail) Failed!void {
             return detail.fail("{x} is {s}", .{ virt, if (page.writable) "writable" else "read-only" });
         if (page.executable != executable)
             return detail.fail("{x} is {s}", .{ virt, if (page.executable) "executable" else "not executable" });
-        if (page.user) return detail.fail("{x} is open to user mode", .{virt});
-        if (!page.default_cache) return detail.fail("{x} has cache bits set", .{virt});
     }
 }
 
@@ -296,8 +312,6 @@ fn directRange(handoff: *const Handoff, detail: *Detail, base: u64, end: u64) Fa
         if (page.phys != phys) return detail.fail("{x} leads to {x}", .{ phys, page.phys });
         if (!page.writable) return detail.fail("{x} is read-only", .{phys});
         if (page.executable) return detail.fail("{x} is executable", .{phys});
-        if (page.user) return detail.fail("{x} is open to user mode", .{phys});
-        if (!page.default_cache) return detail.fail("{x} has cache bits set", .{phys});
         phys +|= page.left;
     }
 }

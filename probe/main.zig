@@ -77,7 +77,12 @@ fn accept() checks.Handoff {
     if (info.major != boot.major) fail.stop("boot info: major is {d}", .{info.major});
     if (info.total_size < @sizeOf(boot.BootInfo)) fail.stop("boot info: total_size is {d}", .{info.total_size});
 
-    const walker: Walker = .{ .cr3 = entry_state.cr3, .window = info.hhdm_offset };
+    const walker: Walker = .{
+        .cr3 = entry_state.cr3,
+        .window = info.hhdm_offset,
+        .address_bits = cpu.physicalAddressBits(),
+        .gib_pages = cpu.hasGibPages(),
+    };
     const stride = info.memmap_stride;
     if (stride < @sizeOf(boot.MemoryRegion) or stride % 8 != 0) fail.stop("memory map: stride is {d}", .{stride});
     const size = std.math.mul(u64, info.memmap_count, stride) catch

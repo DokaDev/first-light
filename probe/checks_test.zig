@@ -22,6 +22,7 @@ const kernel_at = 0x140000;
 const rsdp_at = 0x160010;
 const system_table_at = 0x180000;
 const framebuffer_at = 0x30000000;
+const switch_code_at = 0x148000;
 
 const map_stride = 32; // larger than an entry, which readers must cope with
 const good_map = [_]boot.MemoryRegion{
@@ -60,8 +61,10 @@ const efi_stride = 48;
 
 const present = 1;
 const write = 2;
-const large = 0x80;
 const user = 4;
+const write_through = 0x8;
+const cache_disable = 0x10;
+const large = 0x80;
 const no_execute = 1 << 63;
 
 const Machine = struct {
@@ -95,6 +98,7 @@ const Machine = struct {
         for (0..2) |i| self.map(self.window() + framebuffer_at + i * 4096, framebuffer_at + i * 4096, write | no_execute);
         for ([_]u64{ 0, 0, no_execute, write | no_execute, write | no_execute }, 0..) |access, i|
             self.map(kernel_virt + i * 4096, kernel_at + i * 4096, access);
+        self.map(switch_code_at, switch_code_at, 0);
 
         self.at([3]u64, gdt_at).* = .{ 0, 0x00af9a000000ffff, 0x00cf92000000ffff };
         self.at([8]u8, system_table_at).* = "IBI SYST".*;
@@ -151,7 +155,12 @@ const Machine = struct {
             .state = &self.state,
             .info = info,
             .regions = .{ .bytes = self.memory[map_at..][0 .. good_map.len * map_stride], .stride = map_stride },
-            .walker = .{ .cr3 = tables_at, .window = self.window() },
+            .walker = .{
+                .cr3 = tables_at,
+                .window = self.window(),
+                .address_bits = 40,
+                .gib_pages = true,
+            },
             .gdt = .{ .limit = 23, .base = self.window() + gdt_at },
             .image = .{
                 .code = kernel_virt,
@@ -205,27 +214,27 @@ const Machine = struct {
 
     /// The bit on every level, which is what it takes.
     fn openToUser(self: *Machine, virt: u64) void {
-        self.leaf(virt).* |= user;
-        var table: u64 = tables_at;
-        inline for (.{ 39, 30, 21 }) |shift| {
-            const entry = self.at(u64, table + (virt >> shift & 511) * 8);
-            entry.* |= user;
-            table = entry.* & 0x000ffffffffff000;
-        }
+        for ([_]u6{ 39, 30, 21, 12 }) |shift| self.entryAt(virt, shift).* |= user;
     }
 
-    /// The entry for a 4 KiB page. Makes the tables above it if needed.
     fn leaf(self: *Machine, virt: u64) *align(1) u64 {
+        return self.entryAt(virt, 12);
+    }
+
+    /// The entry that selects with the address bits from `last` up. Makes the tables above it
+    /// if needed.
+    fn entryAt(self: *Machine, virt: u64, last: u6) *align(1) u64 {
         var table: u64 = tables_at;
-        inline for (.{ 39, 30, 21 }) |shift| {
-            const entry = self.at(u64, table + (virt >> shift & 511) * 8);
-            if (entry.* == 0) {
-                entry.* = (tables_at + self.used_tables * 4096) | present | write;
+        var shift: u6 = 39;
+        while (true) : (shift -= 9) {
+            const found = self.at(u64, table + (virt >> shift & 511) * 8);
+            if (shift == last) return found;
+            if (found.* == 0) {
+                found.* = (tables_at + self.used_tables * 4096) | present | write;
                 self.used_tables += 1;
             }
-            table = entry.* & 0x000ffffffffff000;
+            table = found.* & 0x000ffffffffff000;
         }
-        return self.at(u64, table + (virt >> 12 & 511) * 8);
     }
 
     fn fixRsdp(self: *Machine) void {
@@ -402,6 +411,123 @@ const breaks = [_]Break{
             m.state.cr4 |= 1 << 12;
         }
     }.f },
+    .{ .check = "page_tables", .detail = "148000 is open to user mode", .apply = struct {
+        fn f(m: *Machine) void {
+            m.openToUser(switch_code_at);
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "ffffffff80002000 is open to user mode", .apply = struct {
+        fn f(m: *Machine) void {
+            m.openToUser(kernel_virt + 0x2000);
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "110000 is open to user mode", .apply = struct {
+        fn f(m: *Machine) void {
+            m.openToUser(m.window() + info_at);
+        }
+    }.f },
+    // A large page.
+    .{ .check = "page_tables", .detail = "40000000 is open to user mode", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 21).* = 0x200000 | present | large | user;
+            m.entryAt(0, 39).* |= user;
+            m.entryAt(0x40000000, 30).* |= user;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "CR3 has cache bits 8", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.walker.cr3 |= write_through;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "CR3 has cache bits 10", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.walker.cr3 |= cache_disable;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pml4 entry for 0 has cache bits 10", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(switch_code_at, 39).* |= cache_disable;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pdpt entry for ffffffff80000000 has cache bits 8", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(kernel_virt, 30).* |= write_through;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pd entry for 0 has cache bits 18", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(switch_code_at, 21).* |= write_through | cache_disable;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pt entry for 148000 has cache bits 10", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(switch_code_at).* |= cache_disable;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pt entry for ffffffff80001000 has cache bits 80", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(kernel_virt + 0x1000).* |= 0x80;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pd entry for 40000000 has cache bits 1000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 21).* = 0x201000 | present | large;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pml4 entry for 0 has reserved bits 80", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(switch_code_at, 39).* |= large;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pml4 entry for 0 has reserved bits 100", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(switch_code_at, 39).* |= 0x100;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pdpt entry for 40000000 has reserved bits 20000000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 30).* = 0x60000000 | present | large;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pdpt entry for 40000000 has reserved bits 80", .apply = struct {
+        fn f(m: *Machine) void {
+            m.handoff.walker.gib_pages = false;
+            m.entryAt(0x40000000, 30).* = 0x40000000 | present | large;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pd entry for 40000000 has reserved bits 2000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 21).* = 0x202000 | present | large;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pt entry for 148000 has reserved bits 10000000000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(switch_code_at).* |= 1 << 40;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pdpt entry for 0 has reserved bits 8000000000000", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(switch_code_at, 30).* |= 1 << 51;
+        }
+    }.f },
+    // Reading one of these would be a fault, in the test, too.
+    .{ .check = "page_tables", .detail = "pdpt entry for 40000000 leads to a table at 7ffffff000, outside the direct map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 30).* = 0x7ffffff000 | present;
+        }
+    }.f },
+    .{ .check = "page_tables", .detail = "pd entry for 40000000 leads to a table at 200000000, outside the direct map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 21).* = 0x200000000 | present;
+        }
+    }.f },
+    // In loader memory, but missing in the direct map.
+    .{ .check = "page_tables", .detail = "leads to a table at 148000, outside the direct map", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 21).* = switch_code_at | present;
+            m.unmap(m.window() + switch_code_at);
+        }
+    }.f },
     .{ .check = "memory_map", .detail = "no entries", .apply = struct {
         fn f(m: *Machine) void {
             m.handoff.regions.bytes = m.handoff.regions.bytes[0..0];
@@ -481,6 +607,28 @@ const breaks = [_]Break{
             }
         }.f,
     },
+    .{ .check = "ownership", .detail = "page table at 100000 is not", .apply = struct {
+        fn f(m: *Machine) void {
+            m.region(0).length += 0x1000;
+            m.region(1).base += 0x1000;
+            m.region(1).length -= 0x1000;
+        }
+    }.f },
+    .{ .check = "ownership", .detail = "page table at 7ffffff000 is not", .apply = struct {
+        fn f(m: *Machine) void {
+            m.entryAt(0x40000000, 30).* = 0x7ffffff000 | present;
+        }
+    }.f },
+    .{ .check = "kernel_pages", .detail = "ffffffff80001000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(kernel_virt + 0x1000).* |= 1 << 51;
+        }
+    }.f },
+    .{ .check = "direct_map", .detail = "30000000 is not mapped", .apply = struct {
+        fn f(m: *Machine) void {
+            m.leaf(m.window() + framebuffer_at).* |= 1 << 51;
+        }
+    }.f },
     .{ .check = "bss", .detail = "not zero at ffffffff80003ff8", .apply = struct {
         fn f(m: *Machine) void {
             m.state.dirty_bss = kernel_virt + 0x3ff8;
@@ -504,16 +652,6 @@ const breaks = [_]Break{
     .{ .check = "kernel_pages", .detail = "ffffffff80003000 is not mapped", .apply = struct {
         fn f(m: *Machine) void {
             m.unmap(kernel_virt + 0x3000);
-        }
-    }.f },
-    .{ .check = "kernel_pages", .detail = "has cache bits set", .apply = struct {
-        fn f(m: *Machine) void {
-            m.leaf(kernel_virt).* |= 0x10;
-        }
-    }.f },
-    .{ .check = "kernel_pages", .detail = "ffffffff80002000 is open to user mode", .apply = struct {
-        fn f(m: *Machine) void {
-            m.openToUser(kernel_virt + 0x2000);
         }
     }.f },
     .{ .check = "kernel_pages", .detail = "kernel_size is 6000", .apply = struct {
@@ -549,11 +687,6 @@ const breaks = [_]Break{
     .{ .check = "direct_map", .detail = "3ff000 is executable", .apply = struct {
         fn f(m: *Machine) void {
             m.map(m.window() + 0x3ff000, 0x3ff000, write);
-        }
-    }.f },
-    .{ .check = "direct_map", .detail = "110000 is open to user mode", .apply = struct {
-        fn f(m: *Machine) void {
-            m.openToUser(m.window() + info_at);
         }
     }.f },
     .{ .check = "direct_map", .detail = "30001000 is not mapped", .apply = struct {
@@ -908,8 +1041,27 @@ test "what the contract leaves open passes every check" {
             fn userBitOnOneLevel(m: *Machine) void {
                 m.leaf(kernel_virt).* |= user;
                 m.leaf(m.window() + info_at).* |= user;
+                m.leaf(switch_code_at).* |= user;
             }
         }.userBitOnOneLevel,
+        struct {
+            fn userBitOnAllLevelsButOne(m: *Machine) void {
+                m.openToUser(switch_code_at);
+                m.entryAt(switch_code_at, 21).* ^= user;
+            }
+        }.userBitOnAllLevelsButOne,
+        struct {
+            fn noIdentityMapping(m: *Machine) void {
+                m.entryAt(switch_code_at, 39).* = 0;
+            }
+        }.noIdentityMapping,
+        // Large pages, the bits that the CPU ignores, and those that it sets by itself.
+        struct {
+            fn otherMappingsAtLowAddresses(m: *Machine) void {
+                m.entryAt(0x40000000, 30).* = 0x40000000 | present | large | 0x60;
+                m.entryAt(0x80000000, 21).* = 0x200000 | present | large | 0xe00 | 0x3ff << 52;
+            }
+        }.otherMappingsAtLowAddresses,
     };
     for (allowed) |apply| {
         var machine: Machine = undefined;
