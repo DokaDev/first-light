@@ -41,14 +41,16 @@ export fn probe_main() callconv(.c) noreturn {
     const usable = handoff.regions.total(boot.Kind.usable);
     serial.print("MEMMAP entries={d} usable_kib={d}\n", .{ handoff.regions.count(), usable / 1024 });
 
-    var passed: usize = 0;
+    var failed: [checks.all.len][]const u8 = undefined;
+    var failures: usize = 0;
     for (checks.all) |check| {
         var detail: checks.Detail = .{};
         if (check.run(&handoff, &detail)) |_| {
-            passed += 1;
             serial.print("CHECK {s} ok\n", .{check.name});
         } else |_| {
             serial.print("CHECK {s} FAIL {s}\n", .{ check.name, detail.text() });
+            failed[failures] = check.name;
+            failures += 1;
         }
     }
 
@@ -59,12 +61,12 @@ export fn probe_main() callconv(.c) noreturn {
         .usable_bytes = usable,
         .regions = handoff.regions.count(),
         .kernel = handoff.info.kernel_virt_base,
-        .passed = passed,
         .checks = checks.all.len,
+        .failed = failed[0..failures],
     });
 
     waitForQuit();
-    cpu.exit(if (passed == checks.all.len) .success else .failure);
+    cpu.exit(if (failures == 0) .success else .failure);
 }
 
 /// Reads as much of the handoff as the checks need. Stops where docs/boot-info.md says

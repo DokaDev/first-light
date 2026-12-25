@@ -3,12 +3,6 @@
 Everything so far ran in QEMU with OVMF. Nothing here has been tried on a real PC.
 The loader was compared with the source of Linux, EDK2 and Limine as of 2026-12-25.
 
-## To change
-
-| Topic | This loader | Others |
-|---|---|---|
-| Failed check without a serial port | The screen shows only how many passed | - |
-
 ## Same as others
 
 | Topic | This loader | Compared with |

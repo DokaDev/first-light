@@ -8,9 +8,9 @@
 
 A check that never fails proves nothing. Every break is an edit to a copy of the sources in
 build/break/<name>/, which is built and booted. The test passes if the machine reports exactly
-what is written here: the failed checks and nothing else, and the exit status. Breaks that go
-unnoticed are listed as well, with the reason. An edit that no longer fits the sources is a
-failure.
+what is written here: the failed checks and nothing else, and the exit status. The names of the
+failed checks must be on the screen, too. Breaks that go unnoticed are listed as well, with the
+reason. An edit that no longer fits the sources is a failure.
 
 Runs inside the toolchain container. Each directory keeps the broken sources and serial.log.
 """
@@ -24,13 +24,15 @@ import sys
 import tempfile
 import time
 
-from boot_test import CHECKS
+import bdf
+from boot_test import BACKGROUND, BODY_COLOUR, CHECKS, compare, parse_text
 from machine import ACCEL, ROOT, Failure, Machine
 
 PROGRAMS = {"loader": "BOOTX64.efi", "probe": "probe.elf"}
 SOURCES = ["build.zig", "build.zig.zon", "common", "loader", "probe", "assets", "vectors"]
-WORDS = ["LOADER_START", "KERNEL_START", "MEMMAP", "CHECK", "SCREEN_READY", "SCREEN_NONE",
+WORDS = ["LOADER_START", "KERNEL_START", "MEMMAP", "CHECK", "TEXT", "SCREEN_READY", "SCREEN_NONE",
          "PANIC", "LOADER_ERROR"]
+GLYPHS = bdf.load()
 QUIET = 5  # Seconds without a line that count as silence. A good run needs 0.1 for all of them.
 
 # How a run can end. Numbers are exit statuses of QEMU.
@@ -42,15 +44,26 @@ MAIN, FIRMWARE, CPU = "loader/main.zig", "loader/firmware.zig", "loader/cpu.zig"
 ENTER, PROBE = "loader/enter.S", "probe/main.zig"
 
 # Edits that several breaks share.
-MERGE = "    return mergeSorted(found);"
-LAST_REAL_REGION = """    const merged = try mergeSorted(found);
-    var last = merged.len - 1;
-    while (merged[last].kind == Kind.reserved) last -= 1;
+RESULT = "    return regions[0..count];"
+LAST_REAL_REGION = """    var last = count - 1;
+    while (regions[last].kind == Kind.reserved) last -= 1;
 """
+# Moves the start of the ACPI NVS entry one page down, into the usable memory before it.
+OVERLAP = (MAIN, "        const regions = try self.convert(map);\n", """\
+        for (0..map.raw.len / map.descriptor_size) |i| {
+            const entry: *uefi.tables.MemoryDescriptor =
+                @ptrCast(@alignCast(self.raw_map[i * map.descriptor_size ..].ptr));
+            if (entry.type != .acpi_memory_nvs) continue;
+            entry.physical_start -= 4096;
+            entry.number_of_pages += 1;
+            break;
+        }
+        const regions = try self.convert(map);
+""")
 EXIT_CALL = "services.exitBootServices(uefi.handle, map.info.key)"
 STALE_KEY = "@fromBackingInt(@backingInt(map.info.key) + 1)"
 OUT_OF_BOUNDS = "_ = handoff.raw_map[handoff.raw_map.len + kernel.image.segment_count];"
-FIRST_CHECK = "    var passed: usize = 0;\n"
+FIRST_CHECK = "    var failures: usize = 0;\n"
 USER_PAGE = (PAGING, "const flags = present |", "const flags = present | 1 << 2 |")
 USER_TABLE = (PAGING, "self.newTable() | present", "self.newTable() | 1 << 2 | present")
 
@@ -63,6 +76,7 @@ class Break:
     reports: list = ()  # the lines that are not a passed check; <hex> and <n> are any number
     unnoticed: str = ""  # why no check fails
     ram: str = "zeroed"
+    drawn: bool = True  # False if the break makes the probe draw in the wrong place
 
 
 INTACT = Break("nothing broken", [], PASSED)
@@ -125,7 +139,7 @@ BREAKS = [
 
     # Memory map
     Break("kernel reported as Usable",
-          [(MAP, "inside_end, Kind.kernel)", "inside_end, Kind.usable)")],
+          [(MAP, "            kind = Kind.kernel;", "            kind = Kind.usable;")],
           FAILED, ["CHECK ownership FAIL kernel at <hex>+<hex> is not all Kernel",
                    "CHECK memory_kinds FAIL <hex> is Usable, but UEFI type 2 must be Kernel"]),
     Break("ACPI NVS reported as Usable", [(MAP, "10 => Kind.acpi_nvs,", "10 => Kind.usable,")],
@@ -134,20 +148,24 @@ BREAKS = [
           [(MAP, "        8 => Kind.unusable,",
             "        0 => Kind.usable,\n        8 => Kind.unusable,")],
           FAILED, ["CHECK memory_kinds FAIL <hex> is Usable, but UEFI type 0 must be Reserved"]),
-    Break("last region left out", [(MAP, MERGE, LAST_REAL_REGION + "    return merged[0..last];")],
+    Break("last region left out",
+          [(MAP, RESULT, LAST_REAL_REGION + "    return regions[0..last];")],
           FAILED, ["CHECK memory_kinds FAIL <hex> is not listed, but UEFI type 10 must be "
                    "AcpiNvs"]),
     Break("last reserved region left out",
-          [(MAP, MERGE, "    const merged = try mergeSorted(found);\n"
-                        "    return merged[0 .. merged.len - 1];")],
+          [(MAP, RESULT, "    return regions[0 .. count - 1];")],
           PASSED, unnoticed="the format allows it: what is not listed is Reserved"),
     Break("last region one page too long",
-          [(MAP, MERGE, LAST_REAL_REGION + "    merged[last].length += 4096;\n    return merged;")],
+          [(MAP, RESULT, LAST_REAL_REGION + "    regions[last].length += 4096;\n" + RESULT)],
           FAILED, ["CHECK memory_kinds FAIL <hex> is AcpiNvs, but not in the UEFI map"]),
     Break("memory map not sorted",
-          [(MAP, MERGE, "    const merged = try mergeSorted(found);\n"
-                        "    std.mem.reverse(Region, merged);\n    return merged;")],
+          [(MAP, RESULT, "    std.mem.reverse(Region, regions[0..count]);\n" + RESULT)],
           FAILED, ["CHECK memory_map FAIL entry 1 at <hex> starts before <hex>"]),
+    Break("firmware reports overlapping entries", [OVERLAP],
+          PASSED, unnoticed="the loader gives the page the stricter kind, as it should"),
+    Break("overlap resolved to the weaker kind",
+          [OVERLAP, (MAP, "if (rank_a > rank_b)", "if (rank_a < rank_b)")],
+          FAILED, ["CHECK memory_kinds FAIL <hex> is Usable, but UEFI type 10 must be AcpiNvs"]),
     Break("page tables in memory reported as Usable",
           [(MAIN, "try firmware.allocate(services, tables * @sizeOf(paging.Table))",
             "std.mem.sliceAsBytes(try services.allocatePages(.any, .boot_services_data, tables))")],
@@ -170,11 +188,15 @@ BREAKS = [
           FAILED, ["CHECK boot_info FAIL reserved1 is 1"]),
     Break("pitch in pixels instead of bytes",
           [(MAIN, "info.fb_pitch = framebuffer.pitch;", "info.fb_pitch = framebuffer.pitch / 4;")],
-          FAILED, ["CHECK framebuffer FAIL pitch <n> is too small for width <n>"]),
+          FAILED, ["CHECK framebuffer FAIL pitch <n> is too small for width <n>"], drawn=False),
     Break("framebuffer without its flag",
           [(MAIN, "            info.flags |= boot.flag_framebuffer;\n", "")],
           FAILED, ["CHECK direct_map FAIL <hex> is mapped, but should not be",
                    "CHECK framebuffer FAIL fb_addr is <hex> without a framebuffer"]),
+    Break("framebuffer address in usable memory",
+          [(MAIN, "info.fb_addr = framebuffer.addr;", "info.fb_addr = 16 << 20;")],
+          FAILED, ["CHECK direct_map FAIL <hex> is mapped, but should not be",
+                   "CHECK framebuffer FAIL overlaps Usable memory at <hex>"], drawn=False),
     Break("RSDP address 16 bytes off",
           [(MAIN, "info.rsdp_addr = self.found.rsdp;", "info.rsdp_addr = self.found.rsdp + 16;")],
           FAILED, ["CHECK acpi FAIL no signature at <hex>"]),
@@ -250,7 +272,7 @@ BREAKS = [
           FAILED, ["PANIC exception 13 error=50 rip=<hex> cr2=0"]),
     Break("probe reads out of bounds",
           [(PROBE, FIRST_CHECK, "    const map = handoff.regions.bytes;\n"
-            "    var passed: usize = map[map.len + handoff.info.major];\n    passed = 0;\n")],
+            "    var failures: usize = map[map.len + handoff.info.major];\n    failures = 0;\n")],
           FAILED, ["PANIC index out of bounds: index <n>, len <n> at=<hex>"]),
 ]
 
@@ -287,10 +309,23 @@ def build(case, work, cache):
     return image
 
 
-def boot(image, out, accel, ram):
+def check_screen(machine, texts, failed, drawn):
+    """The text must name the failed checks, and the picture must be exactly the text."""
+    names = ("failed    " + " ".join(failed))[:64].rstrip()
+    if texts[6:] != ([(48, 344, 2, BODY_COLOUR, names)] if failed else []):
+        raise Failure(f"wrong text on the screen: {texts}")
+    if drawn:
+        width, height, pixels = machine.capture()
+        compare(width, height, pixels, bdf.render(
+            width, height, bytes.fromhex(BACKGROUND),
+            [(x, y, scale, bytes.fromhex(colour), text) for x, y, scale, colour, text in texts],
+            GLYPHS))
+
+
+def boot(case, image, out, accel):
     """Return the lines that are not a passed check, and how the run ended."""
-    reports, checks, last = [], [], None
-    with Machine(image, out, accel, ram=ram) as machine:
+    reports, checks, failed, texts, last = [], [], [], [], None
+    with Machine(image, out, accel, ram=case.ram) as machine:
         while True:
             try:
                 line = machine.line(*WORDS)
@@ -310,10 +345,15 @@ def boot(image, out, accel, ram):
             if last == "CHECK":
                 checks.append(line.split()[1])
                 if line != f"CHECK {checks[-1]} ok":
+                    failed.append(checks[-1])
                     reports.append(line)
+            if last == "TEXT":
+                texts.append(parse_text(line))
             if last.startswith("SCREEN"):
                 if checks != CHECKS:
                     raise Failure(f"these checks ran: {' '.join(checks)}")
+                if last == "SCREEN_READY":
+                    check_screen(machine, texts, failed, case.drawn)
                 return reports, machine.finish()
             machine.deadline = time.monotonic() + QUIET
 
@@ -330,7 +370,7 @@ def check(case, accel, cache):
         prepare(case, work)
         image = build(case, work, cache)
         try:
-            reports, end = boot(image, work / "run", accel, case.ram)
+            reports, end = boot(case, image, work / "run", accel)
         finally:
             image.unlink()
     except (Failure, OSError, subprocess.SubprocessError) as error:

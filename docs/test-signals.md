@@ -75,6 +75,8 @@ kernel    ffffffff80000000
 checks    14 of 14 passed
 ```
 
+If a check failed, a sixth line `failed` lists the names of the failed checks, separated by spaces. It is cut at 64 characters or at the edge of the screen, whichever comes first.
+
 A line that does not fit on the screen completely is not drawn and not reported as `TEXT`.
 
 The test draws the `TEXT` lines separately from the font source (BDF) and compares the result with the **whole** captured screen, pixel by pixel. The drawing code is different on each side, so a mistake on one side does not stay hidden.
