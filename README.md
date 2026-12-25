@@ -18,6 +18,7 @@ Out of scope: existing bootloaders as a base, legacy BIOS, Secure Boot, anything
 - [boot-protocols.md](docs/boot-protocols.md): Limine, Multiboot2, Linux, `bootloader` crate; what was taken, what was dropped
 - [compiler-on-uefi.md](docs/compiler-on-uefi.md): compiler 0.17.1 and its standard library on UEFI
 - [test-environment.md](docs/test-environment.md): pinned tools, QEMU, OVMF
+- [real-hardware.md](docs/real-hardware.md): not tried yet; compared with Linux, EDK2, Limine
 - [boot-info.md](docs/boot-info.md): handoff format, 168-byte struct and CPU state at entry
 - [test-signals.md](docs/test-signals.md): serial lines, checks, exit codes
 
