@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Run a command inside the pinned toolchain container: ./dev make test
+# CPU and memory are capped so a build never starves the rest of the machine;
+# DEV_CPUS and DEV_MEMORY change the caps.
+set -eu
+root=$(cd "$(dirname "$0")" && pwd)
+hash=$(sha256sum "$root/container/Containerfile" | cut -c1-12)
+image=localhost/first-light-tools:$hash
+cpus=${DEV_CPUS:-4}
+memory=${DEV_MEMORY:-3g}
+
+if ! podman image exists "$image"; then
+    echo "dev: building $image (first run only)" >&2
+    podman build --memory "$memory" --cpu-period 100000 --cpu-quota $((cpus * 100000)) \
+        -t "$image" "$root/container" >&2
+fi
+[ "$#" -gt 0 ] || set -- bash
+
+# No network unless a VNC port is asked for; that port is published on loopback only.
+net="--network=none"
+[ -z "${DEV_VNC_PORT:-}" ] || net="--publish=127.0.0.1:$DEV_VNC_PORT:5901"
+tty=""
+[ ! -t 0 ] || [ ! -t 1 ] || tty="-t"
+kvm=""
+[ ! -w /dev/kvm ] || kvm="--device=/dev/kvm"
+
+mkdir -p "$root/build/cache"
+# shellcheck disable=SC2086
+exec podman run --rm --init -i $tty $net $kvm \
+    --cpus "$cpus" --memory "$memory" --pids-limit 1024 \
+    -v "$root:/work:z" -w /work \
+    -e ZIG_GLOBAL_CACHE_DIR=/work/build/cache/zig -e PYTHONDONTWRITEBYTECODE=1 \
+    "$image" "$@"
