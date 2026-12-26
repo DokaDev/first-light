@@ -1,6 +1,6 @@
 # Break test
 
-`make breaks`: change one place in a copy of the loader or the probe, build it, boot it, and compare what is reported with what is expected ([tests/break_test.py](../tests/break_test.py)). 68 breaks, commit `fac2df3`, KVM, 256 MiB. With TCG the same checks fail.
+`make breaks`: change one place in a copy of the loader or the probe, build it, boot it, and compare what is reported with what is expected ([tests/break_test.py](../tests/break_test.py)). 68 breaks, commit `e765f2f`, KVM, 256 MiB. With TCG the same checks fail.
 
 Exit status 33: all checks passed. 35: a check failed, or panic. 0: the machine reset itself. Addresses differ from build to build.
 
