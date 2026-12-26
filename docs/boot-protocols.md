@@ -18,8 +18,8 @@ Sources: [Limine](https://github.com/Limine-Bootloader/limine-protocol/blob/trun
 
 ## Why not an existing one
 
-For a real product, Limine would be the right choice. Here the object of research is **doing every step ourselves** from power-on to the first screen, so the loader is our own too.
-The format takes proven ideas from the protocols above instead of starting from zero.
+Limine already does all of this. The steps from power-on to the first screen are the question here, so the loader is written from scratch.
+The format is not: most of it is taken from the protocols above.
 
 ## Decisions and reasons
 
