@@ -22,7 +22,7 @@ from machine import ACCEL, ROOT, Failure, Machine
 CHECKS = ["boot_info", "segments", "flags", "stack", "control", "page_tables", "memory_map",
           "ownership", "bss", "kernel_pages", "direct_map", "framebuffer", "acpi", "efi_tables",
           "memory_kinds"]
-BACKGROUND, TITLE_COLOUR, BODY_COLOUR = "102040", "FFFFFF", "C8D4E8"
+BACKGROUND, TEXT_COLOUR = "102040", "C8D4E8"
 EXIT_SUCCESS = 33
 
 
@@ -36,11 +36,10 @@ def parse_text(line):
 
 def expected_texts(width, height, entries, usable_kib):
     """What the document says must be on the screen, lines that do not fit left out."""
-    body = [f"screen    {width}x{height}, 32 bpp", f"memory    {usable_kib // 1024} MiB usable",
-            f"map       {entries} regions", "kernel    ffffffff80000000",
-            f"checks    {len(CHECKS)} of {len(CHECKS)} passed"]
-    texts = [(48, 48, 4, TITLE_COLOUR, "FIRST LIGHT")]
-    texts += [(48, 144 + 40 * i, 2, BODY_COLOUR, text) for i, text in enumerate(body)]
+    lines = [f"screen    {width}x{height}, 32 bpp", f"memory    {usable_kib // 1024} MiB usable",
+             f"map       {entries} regions", "kernel    ffffffff80000000",
+             f"checks    {len(CHECKS)} of {len(CHECKS)} passed"]
+    texts = [(48, 48 + 40 * i, 2, TEXT_COLOUR, text) for i, text in enumerate(lines)]
     return [t for t in texts
             if t[0] + len(t[4]) * 8 * t[2] <= width and t[1] + 16 * t[2] <= height]
 

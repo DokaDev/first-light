@@ -67,10 +67,9 @@ The font is Spleen 8x16. At scale `n`, one pixel of the font is drawn as `n`×`n
 | Line | Position | Scale | Colour | Text |
 |---|---|---:|---|---|
 | Background | Whole screen | - | `102040` | - |
-| Title | (48, 48) | 4 | `FFFFFF` | `FIRST LIGHT` |
-| Body line `i` (from 0) | (48, 144 + 40`i`) | 2 | `C8D4E8` | See below |
+| Text line `i` (from 0) | (48, 48 + 40`i`) | 2 | `C8D4E8` | See below |
 
-The body has five lines in this order. Names are left-aligned in 10 columns.
+There are five text lines, in this order. Names are left-aligned in 10 columns.
 
 ```
 screen    1280x800, 32 bpp

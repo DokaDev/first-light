@@ -25,7 +25,7 @@ import tempfile
 import time
 
 import bdf
-from boot_test import BACKGROUND, BODY_COLOUR, CHECKS, compare, parse_text
+from boot_test import BACKGROUND, CHECKS, TEXT_COLOUR, compare, parse_text
 from machine import ACCEL, ROOT, Failure, Machine
 
 PROGRAMS = {"loader": "BOOTX64.efi", "probe": "probe.elf"}
@@ -397,7 +397,7 @@ def build(case, work, cache):
 def check_screen(machine, width, texts, failed, compared):
     """The text must name the failed checks, and the picture must be exactly the text."""
     names = ("failed    " + " ".join(failed))[:min(64, (width - 48) // 16)].rstrip()
-    if texts[6:] != ([(48, 344, 2, BODY_COLOUR, names)] if failed else []):
+    if texts[5:] != ([(48, 248, 2, TEXT_COLOUR, names)] if failed else []):
         raise Failure(f"wrong text on the screen: {texts}")
     if compared:
         width, height, pixels = machine.capture()

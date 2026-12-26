@@ -16,13 +16,13 @@ import reject_test
 from machine import Failure, Machine
 
 GLYPHS = bdf.load()
-GOLDEN = pathlib.Path(__file__).parent / "golden" / "first_light.txt"
+GOLDEN = pathlib.Path(__file__).parent / "golden" / "glyphs.txt"
 BACK, FORE = bytes.fromhex(bt.BACKGROUND), b"\xff\xff\xff"
 
 
 class Font(unittest.TestCase):
-    def test_title_matches_the_picture_reviewed_by_eye(self):
-        self.assertEqual(bdf.ascii_art("FIRST LIGHT", GLYPHS), GOLDEN.read_text().split())
+    def test_glyphs_match_the_picture_reviewed_by_eye(self):
+        self.assertEqual(bdf.ascii_art("kernel 1280x", GLYPHS), GOLDEN.read_text().split())
 
     def test_scale_and_position(self):
         screen = bdf.render(40, 60, BACK, [(3, 5, 2, FORE, "L")], GLYPHS)
@@ -50,8 +50,8 @@ class Screen(unittest.TestCase):
                 bt.compare(100, 50, bytes(got), want)
 
     def test_expected_texts_drop_lines_that_do_not_fit(self):
-        self.assertEqual(len(bt.expected_texts(1280, 800, 19, 235000)), 6)
-        self.assertEqual(len(bt.expected_texts(1280, 200, 19, 235000)), 2)
+        self.assertEqual(len(bt.expected_texts(1280, 800, 19, 235000)), 5)
+        self.assertEqual(len(bt.expected_texts(1280, 200, 19, 235000)), 4)
         self.assertEqual(len(bt.expected_texts(300, 800, 19, 235000)), 0)
 
 
