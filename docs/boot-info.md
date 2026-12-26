@@ -8,7 +8,7 @@ Reasons for the design: [boot-protocols.md](boot-protocols.md).
 - Little-endian, fixed-size integers only. No bool, enum, pointer types, `usize` or C `long`.
 - Every address is a physical address unless stated otherwise. The kernel adds `hhdm_offset` to access it.
 - The loader fills `reserved` fields with 0 and the kernel ignores them.
-- If `magic` or `major` differs, the kernel stops booting. When `minor` goes up, fields are only added at the end.
+- The kernel checks `magic`, then `major`, then `total_size`. If one is wrong, the fields after it mean nothing. If `magic` or `major` differs, the kernel stops booting. When `minor` goes up, fields are only added at the end.
 - The kernel does not read fields beyond `total_size`. If `total_size` is less than 168, it stops booting.
 - The kernel ignores `flags` bits it does not know.
 
@@ -69,7 +69,8 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 | 7 | Unusable | Do not use |
 
 - Entries are sorted by `base` and do not overlap. No entry has length 0. All entries are 4 KiB aligned.
-- Adjacent entries of the same kind may be merged. Addresses missing from the map count as Reserved.
+- Adjacent entries of the same kind may or may not be merged, so free memory in one piece can go on in the next entry. Addresses missing from the map count as Reserved.
+- The map can end far above the memory. In QEMU a machine with 256 MiB has a Reserved entry that ends at 1 TiB. Tables for the memory are sized by the entries the kernel may use, not by the end of the map.
 - Where entries of the UEFI map overlap, each page gets the most restrictive kind any of them gives it. From weakest to strongest: Usable, AcpiReclaimable, AcpiNvs, EfiRuntime, Unusable, Reserved. If LoaderCode/Data overlaps an entry of any type other than these two, the loader refuses to boot.
 - A UEFI entry that ends at or beyond 2^64 is left out.
 - UEFI ConventionalMemory and BootServicesCode/Data are Usable. The loader stops using the firmware's stack, GDT and page tables before it enters the kernel. Tables reached through `efi_system_table` (SMBIOS, for example) may lie in BootServicesData, so in Usable: copy them before allocating memory.
@@ -82,14 +83,14 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 ## 4. Kernel file
 
 - `\boot\kernel.elf` on the same ESP as the loader.
-- ELF64, little-endian, x86_64, `ET_EXEC`, static. `p_paddr` and all segments other than `PT_LOAD` (dynamic linking, TLS) are ignored. Only `PT_LOAD` is loaded; where the memory size is larger than the file size, the rest is filled with 0.
+- ELF64, little-endian, x86_64, `ET_EXEC`, static. `p_paddr` and all segments other than `PT_LOAD` (dynamic linking, TLS) are ignored. Only `PT_LOAD` is loaded, and one with memory size 0 is skipped; where the memory size is larger than the file size, the rest is filled with 0.
 - The link address is `0xffffffff80000000` or higher and fixed, without relocations. Some compilers make a static PIE by default for a target without an operating system; they need the static relocation model and a linker script.
 - The virtual addresses of `PT_LOAD` are 4 KiB aligned, and different segments do not share a page.
 - The whole kernel is placed in contiguous physical memory. Virtual address `v` is at physical address `v - kernel_virt_base + kernel_phys_base`.
 - Segment permissions (read, write, execute) are applied to the pages as they are. A segment that asks for both write and execute is rejected, and so is one without read.
 - The entry point is inside an executable `PT_LOAD`.
 - `kernel_virt_base` is the lowest and `kernel_virt_base + kernel_size` the highest address of all `PT_LOAD`, rounded to pages. Gaps between segments are part of `kernel_size`, but not mapped.
-- File offset and virtual address of a `PT_LOAD` are equal modulo `p_align`. A `p_align` of 0 or 1 asks for nothing.
+- File offset and virtual address of a `PT_LOAD` are equal modulo `p_align`. A `p_align` of 0 or 1 asks for nothing. The physical address is only aligned to 4 KiB, whatever `p_align` says.
 - Built without SSE, x87 and red zone (`-mno-sse -mno-red-zone` or the same in other compilers) until the kernel has set up FPU state and interrupt stacks itself.
 - Limits: 16 `PT_LOAD` segments, 256 MiB for the file, 256 MiB for the loaded image. The last page of the address space is not used. Section headers are not needed, but if the header names them they must lie inside the file.
 
@@ -99,10 +100,10 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 |---|---|
 | Entry | ELF entry point, System V calling convention, does not return |
 | `RDI` | Virtual address of BootInfo (with `hhdm_offset` added) |
-| Stack | At least 64 KiB below `RSP`, virtual address inside the direct map. `RSP` modulo 16 is 8, and the value at that location is 0 |
+| Stack | At least 64 KiB below `RSP`, virtual address inside the direct map. `RSP` modulo 16 is 8, and the value at that location is 0. There is no guard page below it |
 | Interrupts | Off (`IF` = 0). There is no usable IDT: until the kernel loads its own, any exception or NMI resets the machine |
 | `DF` | 0 |
-| GDT | Built by the loader. `CS` = 0x08 (64-bit code), `SS`/`DS`/`ES` = 0x10 (data) |
+| GDT | Built by the loader. `CS` = 0x08 (64-bit code), `SS`/`DS`/`ES` = 0x10 (data), `FS`/`GS` = 0. The bases of `FS` and `GS`, `TR` and `LDTR` are unspecified |
 | CR4 | `PAE` is 1, `MCE` as the firmware left it, all other bits 0. Other bits of CR0 than those named here are unspecified |
 | Not supported | CPUs without NX, firmware running with 5-level paging, memory to be mapped above 127.5 TiB. The loader refuses them before ExitBootServices |
 | Paging | 4 levels. The kernel, the direct map and the framebuffer are mapped. `CR0.WP` and `EFER.NXE` are on |
@@ -113,6 +114,7 @@ Without a framebuffer, bit 0 of `flags` and all `fb_` fields are 0. The kernel c
 | Caching | The PWT, PCD and PAT bits of every mapping are 0, which selects PAT entry 0. The loader does not touch the PAT and the MTRRs; it relies on entry 0 being write-back (the reset value) and on the MTRRs making the framebuffer uncached. A kernel that maps the framebuffer as write-combining also has to change or remove its alias in the direct map |
 | Identity mapping of low addresses | May still be present, but the kernel does not rely on it |
 | SSE/x87 | The kernel does not rely on it |
+| Devices | Unspecified. Serial ports, interrupt controllers and timers are as the firmware left them |
 | Other CPUs | Not started. The kernel finds them through the ACPI MADT and wakes them |
 | UEFI | ExitBootServices is done. SetVirtualAddressMap is not called |
 
