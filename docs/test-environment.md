@@ -38,7 +38,7 @@ Example of a difference: a PML4 entry with bit 8 set. With KVM on an AMD CPU the
 
 ## Caution: KVM inside a virtual machine
 
-On an AMD CPU, while a guest started with KVM inside a virtual machine is running, the outer virtual machine must not be saved or migrated. The result is undefined, and the outer operating system may stop ([kernel documentation](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html)).
+On an AMD CPU, while a guest started with KVM inside a virtual machine is running, the outer virtual machine must not be saved or migrated. The result is undefined, and the outer operating system may stop ([kernel documentation](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html)). Moving it while it runs works if the computer outside has Linux 7.2 and QEMU 11.1.0 or later ([L187-L190](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/Documentation/virt/kvm/x86/running-nested-guests.rst#L187-L190)).
 One of the reasons why QEMU is always shut down when a test ends or fails.
 
 ## Guards against false passes
