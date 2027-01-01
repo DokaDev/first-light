@@ -1,4 +1,4 @@
-# first-light
+# uefi-elf-loader
 
 Research notes: what happens on an x86_64 PC between UEFI and the first text on the screen.
 To try it out, a loader (`loader/`) and a small kernel that only checks what it was handed (`probe/`).
@@ -28,7 +28,7 @@ Details and sources: [boot process](docs/boot-process.md), [other boot protocols
 - Bit 8 of a PML4 entry faults with KVM on an AMD CPU and does nothing in TCG.
 - The panic state was in `.bss`. If `.bss` was the broken part, the panic handler faulted as well and the machine reset without a message. The state is in `.data` now.
 - The paging test took its expected values from functions of the loader and missed two mistakes. The values are written out in the test now.
-- A second kernel in another language, written from [boot-info.md](docs/boot-info.md) alone, booted at the first try and reads the same memory map ([its source](https://github.com/DokaDev/which-page-next/tree/main/kernel)). Eight things were missing in the document, for example that the map can end far above the memory. They are in it now.
+- A second kernel in another language, written from [boot-info.md](docs/boot-info.md) alone, booted at the first try and reads the same memory map ([its source](https://github.com/DokaDev/page-allocators/tree/main/kernel)). Eight things were missing in the document, for example that the map can end far above the memory. They are in it now.
 - The memory map depends on the size of the kernel file. The loader's buffer for the file is free again before the stack is allocated, and the stack goes into that hole if it is large enough.
 - In 3 to 9 % of boots the probe never saw `Q`, the byte that ends the test. It tests the serial port in loopback mode, and QEMU seems to stop reading its input when a byte arrives during that time. One more read of the data register after the loopback test fixed it (240 of 240 boots).
 

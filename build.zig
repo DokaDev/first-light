@@ -8,7 +8,7 @@ const font = "assets/font/spleen-8x16.bdf";
 comptime {
     // Every minor release of Zig changes the language, and minimum_zig_version is only advice.
     if (!std.mem.eql(u8, builtin.zig_version_string, required_zig))
-        @compileError("first-light needs exactly Zig " ++ required_zig ++ ", this is " ++
+        @compileError("uefi-elf-loader needs exactly Zig " ++ required_zig ++ ", this is " ++
             builtin.zig_version_string ++ "; ./dev provides the right one");
 }
 

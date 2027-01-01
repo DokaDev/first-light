@@ -38,7 +38,7 @@ jobs:
           [ ! -f toolchain.tar ] || podman load --quiet --input toolchain.tar
           ./dev zig version
           [ -f toolchain.tar ] || podman save --quiet --output toolchain.tar \
-            "$(podman images --format '{{.Repository}}:{{.Tag}}' | grep first-light-tools)"
+            "$(podman images --format '{{.Repository}}:{{.Tag}}' | grep uefi-elf-loader-tools)"
 
       - name: Save the toolchain container
         if: steps.image.outputs.cache-hit != 'true'
